@@ -306,7 +306,7 @@ pub async fn update_stock_journal(
 
     sqlx::query(
         "UPDATE vouchers
-         SET voucher_date = ?, total_amount = ?, narration = ?
+         SET voucher_date = ?, total_amount = ?, narration = ?, updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND voucher_type = 'stock_journal'",
     )
     .bind(&data.voucher_date)
@@ -413,7 +413,7 @@ pub async fn delete_stock_journal(registry: State<'_, Arc<DbRegistry>>, id: Stri
     crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, &id).await?;
 
     sqlx::query(
-        "UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'stock_journal'",
+        "UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'stock_journal'",
     )
     .bind(&id)
     .execute(&mut *tx)

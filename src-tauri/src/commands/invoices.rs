@@ -181,6 +181,7 @@ pub(crate) struct DiscountAllocationInput {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedVoucherLine {
+    pub(crate) id: Option<String>,
     item_type: String,
     product_id: Option<String>,
     service_id: Option<String>,
@@ -390,6 +391,7 @@ pub(crate) async fn prepare_voucher_line(
         hsn_sac_code,
         gst_slab_id,
         effective_rate,
+        id: None,
         is_margin_scheme: false, // default; caller sets this from invoice-level flag
         purchase_cost: 0.0,      // default; caller sets this from item payload
     })
@@ -423,6 +425,7 @@ pub(crate) fn finalize_processed_items(
     );
 
     let mut items = Vec::with_capacity(prepared_lines.len());
+    let mut seen_ids = std::collections::HashSet::new();
     let mut total_cgst = 0.0;
     let mut total_sgst = 0.0;
     let mut total_igst = 0.0;
@@ -462,8 +465,25 @@ pub(crate) fn finalize_processed_items(
         total_sgst += split.sgst_amount;
         total_igst += split.igst_amount;
 
+        let line_id = line
+            .id
+            .filter(|s| !s.trim().is_empty() && s.trim().len() >= 30)
+            .and_then(|s| {
+                let clean = s.trim().to_string();
+                if seen_ids.insert(clean.clone()) {
+                    Some(clean)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                let new_id = Uuid::now_v7().to_string();
+                seen_ids.insert(new_id.clone());
+                new_id
+            });
+
         items.push(ProcessedVoucherItem {
-            id: Uuid::now_v7().to_string(),
+            id: line_id,
             item_type: line.item_type,
             product_id: line.product_id,
             service_id: line.service_id,
@@ -513,6 +533,8 @@ pub(crate) fn finalize_processed_items(
 
 #[derive(Deserialize, Clone)]
 pub struct CreatePurchaseInvoiceItem {
+    #[serde(default)]
+    pub id: Option<String>,
     #[serde(default = "default_item_type")]
     pub item_type: String, // "product" | "service"
     pub product_id: Option<String>, // nullable — None for service lines
@@ -847,28 +869,28 @@ pub async fn create_purchase_invoice(
         } else {
             resolved_product_ids[i].as_deref().unwrap_or("")
         };
-        prepared_lines.push(
-            prepare_voucher_line(
-                &mut tx,
-                &pool,
-                "purchase",
-                &item.item_type,
-                item_id,
-                item.unit_id.as_deref(),
-                item.description.clone(),
-                item.initial_quantity,
-                item.count,
-                item.deduction_per_unit,
-                item.rate,
-                item.tax_rate,
-                item.discount_percent,
-                item.discount_amount,
-                item.remarks.clone(),
-                tax_inclusive,
-                gst_disabled,
-            )
-            .await?,
-        );
+        let mut line = prepare_voucher_line(
+            &mut tx,
+            &pool,
+            "purchase",
+            &item.item_type,
+            item_id,
+            item.unit_id.as_deref(),
+            item.description.clone(),
+            item.initial_quantity,
+            item.count,
+            item.deduction_per_unit,
+            item.rate,
+            item.tax_rate,
+            item.discount_percent,
+            item.discount_amount,
+            item.remarks.clone(),
+            tax_inclusive,
+            gst_disabled,
+        )
+        .await?;
+        line.id = item.id.clone();
+        prepared_lines.push(line);
     }
 
     let (processed, discount_rate, discount_amount) = finalize_processed_items(
@@ -1174,7 +1196,7 @@ pub async fn delete_purchase_invoice(
     crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, &id).await?;
 
     // Soft delete the voucher
-    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'purchase_invoice'")
+    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'purchase_invoice'")
         .bind(&id)
         .execute(&mut *tx)
         .await
@@ -1267,28 +1289,28 @@ pub async fn update_purchase_invoice(
         } else {
             resolved_product_ids[i].as_deref().unwrap_or("")
         };
-        prepared_lines.push(
-            prepare_voucher_line(
-                &mut tx,
-                &pool,
-                "purchase",
-                &item.item_type,
-                item_id,
-                item.unit_id.as_deref(),
-                item.description.clone(),
-                item.initial_quantity,
-                item.count,
-                item.deduction_per_unit,
-                item.rate,
-                item.tax_rate,
-                item.discount_percent,
-                item.discount_amount,
-                item.remarks.clone(),
-                tax_inclusive,
-                gst_disabled,
-            )
-            .await?,
-        );
+        let mut line = prepare_voucher_line(
+            &mut tx,
+            &pool,
+            "purchase",
+            &item.item_type,
+            item_id,
+            item.unit_id.as_deref(),
+            item.description.clone(),
+            item.initial_quantity,
+            item.count,
+            item.deduction_per_unit,
+            item.rate,
+            item.tax_rate,
+            item.discount_percent,
+            item.discount_amount,
+            item.remarks.clone(),
+            tax_inclusive,
+            gst_disabled,
+        )
+        .await?;
+        line.id = item.id.clone();
+        prepared_lines.push(line);
     }
 
     let (processed, discount_rate, discount_amount) = finalize_processed_items(
@@ -1338,7 +1360,8 @@ pub async fn update_purchase_invoice(
          SET voucher_date = ?, party_id = ?, party_type = ?, reference = ?, subtotal = ?, 
              discount_rate = ?, discount_amount = ?, tax_amount = ?, total_amount = ?, narration = ?,
              tax_inclusive = ?, cgst_amount = ?, sgst_amount = ?, igst_amount = ?, grand_total = ?, gst_disabled = ?,
-             currency_id = ?, exchange_rate = ?, foreign_total = ?, freight_charge = ?, round_off = ?
+             currency_id = ?, exchange_rate = ?, foreign_total = ?, freight_charge = ?, round_off = ?,
+             updated_at = CURRENT_TIMESTAMP
          WHERE id = ?"
     )
     .bind(&invoice.voucher_date).bind(&invoice.supplier_id).bind(&invoice.party_type).bind(&invoice.reference)
@@ -1763,6 +1786,8 @@ pub struct SalesInvoiceItem {
 
 #[derive(Deserialize)]
 pub struct CreateSalesInvoiceItem {
+    #[serde(default)]
+    pub id: Option<String>,
     #[serde(default = "default_item_type")]
     pub item_type: String, // "product" | "service"
     pub product_id: Option<String>, // nullable — None for service lines
@@ -2123,6 +2148,7 @@ pub async fn create_sales_invoice(
             gst_disabled,
         )
         .await?;
+        line.id = item.id.clone();
         // Apply margin scheme: set per-item purchase_cost (WAC fallback if not provided)
         if invoice.is_margin_scheme_invoice {
             line.is_margin_scheme = true;
@@ -2510,7 +2536,7 @@ pub async fn delete_sales_invoice(
     crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, &id).await?;
 
     // Soft delete the voucher
-    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'sales_invoice'")
+    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'sales_invoice'")
         .bind(&id)
         .execute(&mut *tx)
         .await
@@ -2587,6 +2613,7 @@ pub async fn update_sales_invoice(
             gst_disabled,
         )
         .await?;
+        line.id = item.id.clone();
         if invoice.is_margin_scheme_invoice {
             line.is_margin_scheme = true;
             line.purchase_cost = if item.purchase_cost > 0.0 {
@@ -2656,7 +2683,8 @@ pub async fn update_sales_invoice(
          SET voucher_date = ?, party_id = ?, salesperson_id = ?, party_type = ?, reference = ?, subtotal = ?, 
              discount_rate = ?, discount_amount = ?, tax_amount = ?, total_amount = ?, narration = ?,
              tax_inclusive = ?, cgst_amount = ?, sgst_amount = ?, igst_amount = ?, grand_total = ?, metadata = ?,
-             currency_id = ?, exchange_rate = ?, foreign_total = ?, is_margin_scheme_invoice = ?, gst_disabled = ?, freight_charge = ?, round_off = ?
+             currency_id = ?, exchange_rate = ?, foreign_total = ?, is_margin_scheme_invoice = ?, gst_disabled = ?, freight_charge = ?, round_off = ?,
+             updated_at = CURRENT_TIMESTAMP
          WHERE id = ?"
     )
     .bind(&invoice.voucher_date).bind(&invoice.customer_id).bind(&invoice.salesperson_id).bind(&invoice.party_type).bind(&invoice.reference)

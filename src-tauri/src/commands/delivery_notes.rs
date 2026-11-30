@@ -450,7 +450,8 @@ pub async fn update_delivery_note(
         "UPDATE vouchers
          SET voucher_date = ?, party_id = ?, salesperson_id = ?, party_type = ?, reference = ?, subtotal = ?,
              discount_rate = ?, discount_amount = ?, tax_amount = ?, freight_charge = ?, round_off = ?, total_amount = ?, narration = ?,
-             tax_inclusive = ?, cgst_amount = ?, sgst_amount = ?, igst_amount = ?, grand_total = ?, metadata = ?, gst_disabled = ?
+             tax_inclusive = ?, cgst_amount = ?, sgst_amount = ?, igst_amount = ?, grand_total = ?, metadata = ?, gst_disabled = ?,
+             updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND voucher_type = 'delivery_note'"
     )
     .bind(&note.voucher_date).bind(&note.customer_id).bind(&note.salesperson_id).bind(&note.party_type)
@@ -550,7 +551,7 @@ pub async fn delete_delivery_note(
 
     // Soft delete the voucher
     sqlx::query(
-        "UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'delivery_note'",
+        "UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'delivery_note'",
     )
     .bind(&id)
     .execute(&mut *tx)

@@ -2647,7 +2647,70 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Er
     // Migration: Add route_id to suppliers
     let _ = sqlx::query("ALTER TABLE suppliers ADD COLUMN route_id TEXT REFERENCES routes(id)").execute(pool).await;
 
+    // Cleanup any duplicate or orphan child records across vouchers
+    cleanup_duplicate_child_records(pool).await;
+
     Ok(())
+}
+
+/// Deduplicate child records and purge orphan child records of deleted or missing vouchers.
+pub async fn cleanup_duplicate_child_records(pool: &SqlitePool) {
+    // 1. Purge child records referencing non-existent vouchers
+    let _ = sqlx::query("DELETE FROM voucher_items WHERE voucher_id NOT IN (SELECT id FROM vouchers)").execute(pool).await;
+    let _ = sqlx::query("DELETE FROM stock_movements WHERE voucher_id NOT IN (SELECT id FROM vouchers)").execute(pool).await;
+    let _ = sqlx::query("DELETE FROM journal_entries WHERE voucher_id NOT IN (SELECT id FROM vouchers)").execute(pool).await;
+    let _ = sqlx::query("DELETE FROM payment_allocations WHERE payment_voucher_id NOT IN (SELECT id FROM vouchers) AND invoice_voucher_id NOT IN (SELECT id FROM vouchers)").execute(pool).await;
+
+    // 2. Purge child records belonging to soft-deleted vouchers
+    let _ = sqlx::query("DELETE FROM voucher_items WHERE voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL)").execute(pool).await;
+    let _ = sqlx::query("DELETE FROM stock_movements WHERE voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL)").execute(pool).await;
+    let _ = sqlx::query("DELETE FROM journal_entries WHERE voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL)").execute(pool).await;
+    let _ = sqlx::query("DELETE FROM payment_allocations WHERE payment_voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL) OR invoice_voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL)").execute(pool).await;
+
+    // 3. Deduplicate voucher_items: keep newest row per (voucher_id, product_id, service_id, description, rate, final_quantity, amount)
+    let _ = sqlx::query(
+        "DELETE FROM voucher_items
+         WHERE id IN (
+             SELECT id FROM (
+                 SELECT id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY voucher_id, COALESCE(product_id, ''), COALESCE(service_id, ''), COALESCE(description, ''), rate, final_quantity, amount
+                            ORDER BY id DESC
+                        ) as rn
+                 FROM voucher_items
+             ) WHERE rn > 1
+         )"
+    ).execute(pool).await;
+
+    // 4. Deduplicate stock_movements: keep newest row per (voucher_id, product_id, movement_type, quantity, rate, amount)
+    let _ = sqlx::query(
+        "DELETE FROM stock_movements
+         WHERE id IN (
+             SELECT id FROM (
+                 SELECT id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY voucher_id, product_id, movement_type, quantity, rate, amount
+                            ORDER BY id DESC
+                        ) as rn
+                 FROM stock_movements
+             ) WHERE rn > 1
+         )"
+    ).execute(pool).await;
+
+    // 5. Deduplicate journal_entries: keep newest row per (voucher_id, account_id, debit, credit, COALESCE(narration, ''))
+    let _ = sqlx::query(
+        "DELETE FROM journal_entries
+         WHERE id IN (
+             SELECT id FROM (
+                 SELECT id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY voucher_id, account_id, debit, credit, COALESCE(narration, '')
+                            ORDER BY id DESC
+                        ) as rn
+                 FROM journal_entries
+             ) WHERE rn > 1
+         )"
+    ).execute(pool).await;
 }
 
 async fn backfill_voucher_sequences(pool: &SqlitePool) -> Result<(), sqlx::Error> {

@@ -674,7 +674,7 @@ pub async fn delete_payment(
     crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, &id).await?;
 
     // Soft delete voucher
-    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'payment'")
+    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'payment'")
         .bind(&id)
         .execute(&mut *tx)
         .await
@@ -760,7 +760,8 @@ pub async fn update_payment(
             account_id = ?,
             currency_id = ?,
             exchange_rate = ?,
-            foreign_total = ?
+            foreign_total = ?,
+            updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND voucher_type = 'payment'",
     )
     .bind(&payment.voucher_date)
@@ -1784,7 +1785,7 @@ pub async fn delete_receipt(
     crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, &id).await?;
 
     // Soft delete voucher
-    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'receipt'")
+    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'receipt'")
         .bind(&id)
         .execute(&mut *tx)
         .await
@@ -1870,7 +1871,8 @@ pub async fn update_receipt(
             account_id = ?,
             currency_id = ?,
             exchange_rate = ?,
-            foreign_total = ?
+            foreign_total = ?,
+            updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND voucher_type = 'receipt'",
     )
     .bind(&receipt.voucher_date)
@@ -2465,7 +2467,7 @@ pub async fn delete_journal_entry(
     crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, &id).await?;
 
     // Soft delete voucher
-    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)
         .await
@@ -2605,7 +2607,7 @@ pub async fn delete_opening_balance(
     // Handle voucher deletion sequence decrement and rename to free the unique constraint
     crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, &id).await?;
 
-    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'opening_balance'")
+    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'opening_balance'")
         .bind(&id)
         .execute(&mut *tx)
         .await
@@ -2791,7 +2793,8 @@ pub async fn update_journal_entry(
             voucher_date = ?, 
             reference = ?, 
             total_amount = ?, 
-            narration = ?
+            narration = ?,
+            updated_at = CURRENT_TIMESTAMP
          WHERE id = ?",
     )
     .bind(&entry.voucher_date)
@@ -2941,7 +2944,8 @@ pub async fn update_opening_balance(
             reference = ?, 
             narration = ?,
             party_id = ?,
-            total_amount = ?
+            total_amount = ?,
+            updated_at = CURRENT_TIMESTAMP
          WHERE id = ?",
     )
     .bind(

@@ -962,6 +962,7 @@ export default function SalesInvoicePage() {
             freight_charge: salesState.form.freight_charge || null,
             round_off: salesState.totals.roundOff || null,
             items: salesState.items.map(item => ({
+              id: item.id?.startsWith('loaded-') ? item.id.replace('loaded-', '') : (item.id || null),
               item_type: item.item_type || 'product',
               product_id: item.item_type === 'service' ? null : (item.product_id || null),
               service_id: item.item_type === 'service' ? (item.service_id || null) : null,
@@ -1022,6 +1023,7 @@ export default function SalesInvoicePage() {
             freight_charge: salesState.form.freight_charge || null,
             round_off: salesState.totals.roundOff || null,
             items: salesState.items.map(item => ({
+              id: item.id?.startsWith('loaded-') ? item.id.replace('loaded-', '') : (item.id || null),
               item_type: item.item_type || 'product',
               product_id: item.item_type === 'service' ? null : (item.product_id || null),
               service_id: item.item_type === 'service' ? (item.service_id || null) : null,

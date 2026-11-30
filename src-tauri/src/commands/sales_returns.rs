@@ -957,7 +957,7 @@ pub async fn update_sales_return(
 
     sqlx::query(
         "UPDATE vouchers
-         SET voucher_date = ?, party_id = ?, party_type = ?, reference = ?, subtotal = ?, discount_rate = ?, discount_amount = ?, tax_amount = ?, freight_charge = ?, round_off = ?, total_amount = ?, narration = ?, status = 'posted', tax_inclusive = ?, grand_total = ?, gst_disabled = ?, currency_id = ?, exchange_rate = ?, foreign_total = ?
+         SET voucher_date = ?, party_id = ?, party_type = ?, reference = ?, subtotal = ?, discount_rate = ?, discount_amount = ?, tax_amount = ?, freight_charge = ?, round_off = ?, total_amount = ?, narration = ?, status = 'posted', tax_inclusive = ?, grand_total = ?, gst_disabled = ?, currency_id = ?, exchange_rate = ?, foreign_total = ?, updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND voucher_type = 'sales_return'",
     )
     .bind(&invoice.voucher_date)
@@ -1289,7 +1289,7 @@ pub async fn delete_sales_return(
     // Handle voucher deletion sequence decrement and rename to free the unique constraint
     crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, &id).await?;
 
-    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'sales_return'")
+    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'sales_return'")
         .bind(&id)
         .execute(&mut *tx)
         .await

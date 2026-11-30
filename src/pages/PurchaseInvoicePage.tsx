@@ -847,6 +847,7 @@ export default function PurchaseInvoicePage() {
             currency_id: isMultiCurrencyEnabled ? purchaseState.currency_id : null,
             exchange_rate: isMultiCurrencyEnabled && purchaseState.currency_id ? purchaseState.exchange_rate : 1.0,
             items: purchaseState.items.map(item => ({
+              id: item.id?.startsWith('loaded-') ? item.id.replace('loaded-', '') : (item.id || null),
               item_type: item.item_type || 'product',
               product_id: item.item_type === 'service' ? null : (item.product_id || null),
               service_id: item.item_type === 'service' ? (item.service_id || null) : null,
@@ -962,6 +963,7 @@ export default function PurchaseInvoicePage() {
             currency_id: isMultiCurrencyEnabled ? purchaseState.currency_id : null,
             exchange_rate: isMultiCurrencyEnabled && purchaseState.currency_id ? purchaseState.exchange_rate : 1.0,
             items: purchaseState.items.map(item => ({
+              id: item.id?.startsWith('loaded-') ? item.id.replace('loaded-', '') : (item.id || null),
               item_type: item.item_type || 'product',
               product_id: item.item_type === 'service' ? null : (item.product_id || null),
               service_id: item.item_type === 'service' ? (item.service_id || null) : null,
