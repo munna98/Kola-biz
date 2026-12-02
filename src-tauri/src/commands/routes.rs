@@ -64,7 +64,7 @@ pub async fn update_route(
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
     sqlx::query(
-        "UPDATE routes SET name = ?, description = ? WHERE id = ?",
+        "UPDATE routes SET name = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     )
     .bind(&route.name)
     .bind(&route.description)
@@ -81,7 +81,7 @@ pub async fn delete_route(
     id: String,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
-    sqlx::query("UPDATE routes SET is_active = 0 WHERE id = ?")
+    sqlx::query("UPDATE routes SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)
         .await

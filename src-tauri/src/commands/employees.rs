@@ -224,7 +224,8 @@ pub async fn update_employee(
     sqlx::query(
         "UPDATE employees SET 
             code = ?, name = ?, designation = ?, phone = ?, email = ?, 
-            address = ?, joining_date = ?, status = ?, account_group = ?
+            address = ?, joining_date = ?, status = ?, account_group = ?,
+            updated_at = CURRENT_TIMESTAMP
          WHERE id = ?",
     )
     .bind(&data.code)
@@ -268,7 +269,7 @@ pub async fn update_employee(
     if let Some(acc_id) = account_id {
         sqlx::query(
             "UPDATE chart_of_accounts 
-             SET account_name = ?, account_code = COALESCE(NULLIF(?, ''), account_code), account_group = ?, account_type = ? 
+             SET account_name = ?, account_code = COALESCE(NULLIF(?, ''), account_code), account_group = ?, account_type = ?, updated_at = CURRENT_TIMESTAMP 
              WHERE id = ?"
         )
         .bind(&data.name)
@@ -297,7 +298,7 @@ pub async fn update_employee(
         .await
         .map_err(|e| format!("Failed to create missing ledger: {}", e))?;
 
-        sqlx::query("UPDATE employees SET account_id = ? WHERE id = ?")
+        sqlx::query("UPDATE employees SET account_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(&new_acc_id)
             .bind(&data.id)
             .execute(&mut *tx)
@@ -332,7 +333,7 @@ pub async fn update_employee(
                     .map_err(|e| format!("Failed to create user: {}", e))?;
 
                 // Link to employee
-                sqlx::query("UPDATE employees SET user_id = ? WHERE id = ?")
+                sqlx::query("UPDATE employees SET user_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                     .bind(&uid)
                     .bind(&data.id)
                     .execute(&mut *tx)
@@ -348,7 +349,7 @@ pub async fn update_employee(
         else if let Some(uid) = current_user_id {
             // Optional: Update role if changed
             if let Some(role) = &data.role {
-                sqlx::query("UPDATE users SET role = ?, full_name = ? WHERE id = ?")
+                sqlx::query("UPDATE users SET role = ?, full_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                     .bind(role)
                     .bind(&data.name)
                     .bind(&uid)
@@ -362,7 +363,7 @@ pub async fn update_employee(
                 if !password.is_empty() {
                     let password_hash =
                         bcrypt::hash(password, bcrypt::DEFAULT_COST).map_err(|e| e.to_string())?;
-                    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+                    sqlx::query("UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                         .bind(password_hash)
                         .bind(&uid)
                         .execute(&mut *tx)
@@ -375,7 +376,7 @@ pub async fn update_employee(
         // CASE C: User wants NO login, but CURRENTLY has one -> Delete User (Revoke Access)
         if let Some(uid) = current_user_id {
             // Unlink from employee first
-            sqlx::query("UPDATE employees SET user_id = NULL WHERE id = ?")
+            sqlx::query("UPDATE employees SET user_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                 .bind(&data.id)
                 .execute(&mut *tx)
                 .await
@@ -401,7 +402,7 @@ pub async fn delete_employee(
 ) -> Result<String, String> {
     let pool = registry.active_pool().await?;
     // Soft delete
-    sqlx::query("UPDATE employees SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+    sqlx::query("UPDATE employees SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(id)
         .execute(&pool)
         .await

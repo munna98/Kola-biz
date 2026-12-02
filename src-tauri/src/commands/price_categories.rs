@@ -96,7 +96,7 @@ pub async fn create_price_category(
 
     // If this is being set as default, clear other defaults first
     if is_default == 1 {
-        sqlx::query("UPDATE price_categories SET is_default = 0")
+        sqlx::query("UPDATE price_categories SET is_default = 0, updated_at = CURRENT_TIMESTAMP")
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
@@ -144,7 +144,7 @@ pub async fn update_price_category(
 
     // If this is being set as default, clear other defaults first
     if is_default == 1 {
-        sqlx::query("UPDATE price_categories SET is_default = 0 WHERE id != ?")
+        sqlx::query("UPDATE price_categories SET is_default = 0, updated_at = CURRENT_TIMESTAMP WHERE id != ?")
             .bind(&id)
             .execute(&pool)
             .await

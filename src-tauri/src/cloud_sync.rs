@@ -408,6 +408,19 @@ async fn cleanup_local_duplicate_child_records(conn: &mut sqlx::SqliteConnection
     let _ = sqlx::query("DELETE FROM journal_entries WHERE voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL)").execute(&mut *conn).await;
     let _ = sqlx::query("DELETE FROM payment_allocations WHERE payment_voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL) OR invoice_voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL)").execute(&mut *conn).await;
 
+    // Custom order children cleanup
+    let _ = sqlx::query("DELETE FROM custom_order_materials WHERE order_id NOT IN (SELECT id FROM custom_orders) OR order_id IN (SELECT id FROM custom_orders WHERE deleted_at IS NOT NULL)").execute(&mut *conn).await;
+    let _ = sqlx::query("DELETE FROM custom_order_purchases WHERE order_id NOT IN (SELECT id FROM custom_orders) OR order_id IN (SELECT id FROM custom_orders WHERE deleted_at IS NOT NULL)").execute(&mut *conn).await;
+    let _ = sqlx::query("DELETE FROM custom_order_services WHERE order_id NOT IN (SELECT id FROM custom_orders) OR order_id IN (SELECT id FROM custom_orders WHERE deleted_at IS NOT NULL)").execute(&mut *conn).await;
+
+    // Service order children cleanup
+    let _ = sqlx::query("DELETE FROM service_order_parts WHERE order_id NOT IN (SELECT id FROM service_orders) OR order_id IN (SELECT id FROM service_orders WHERE deleted_at IS NOT NULL)").execute(&mut *conn).await;
+    let _ = sqlx::query("DELETE FROM service_order_labour WHERE order_id NOT IN (SELECT id FROM service_orders) OR order_id IN (SELECT id FROM service_orders WHERE deleted_at IS NOT NULL)").execute(&mut *conn).await;
+    let _ = sqlx::query("DELETE FROM service_order_status_log WHERE order_id NOT IN (SELECT id FROM service_orders) OR order_id IN (SELECT id FROM service_orders WHERE deleted_at IS NOT NULL)").execute(&mut *conn).await;
+
+    // Product unit conversions cleanup
+    let _ = sqlx::query("DELETE FROM product_unit_conversions WHERE product_id NOT IN (SELECT id FROM products) OR product_id IN (SELECT id FROM products WHERE deleted_at IS NOT NULL)").execute(&mut *conn).await;
+
     let _ = sqlx::query(
         "DELETE FROM voucher_items WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY voucher_id, COALESCE(product_id, ''), COALESCE(service_id, ''), COALESCE(description, ''), rate, final_quantity, amount ORDER BY id DESC) as rn FROM voucher_items) WHERE rn > 1)"
     ).execute(&mut *conn).await;
@@ -416,6 +429,9 @@ async fn cleanup_local_duplicate_child_records(conn: &mut sqlx::SqliteConnection
     ).execute(&mut *conn).await;
     let _ = sqlx::query(
         "DELETE FROM journal_entries WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY voucher_id, account_id, debit, credit, COALESCE(narration, '') ORDER BY id DESC) as rn FROM journal_entries) WHERE rn > 1)"
+    ).execute(&mut *conn).await;
+    let _ = sqlx::query(
+        "DELETE FROM product_unit_conversions WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY product_id, unit_id ORDER BY id DESC) as rn FROM product_unit_conversions) WHERE rn > 1)"
     ).execute(&mut *conn).await;
 }
 
@@ -429,9 +445,17 @@ async fn cleanup_remote_duplicate_child_records(conn: &libsql::Connection) {
         "DELETE FROM stock_movements WHERE voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL)",
         "DELETE FROM journal_entries WHERE voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL)",
         "DELETE FROM payment_allocations WHERE payment_voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL) OR invoice_voucher_id IN (SELECT id FROM vouchers WHERE deleted_at IS NOT NULL)",
+        "DELETE FROM custom_order_materials WHERE order_id NOT IN (SELECT id FROM custom_orders) OR order_id IN (SELECT id FROM custom_orders WHERE deleted_at IS NOT NULL)",
+        "DELETE FROM custom_order_purchases WHERE order_id NOT IN (SELECT id FROM custom_orders) OR order_id IN (SELECT id FROM custom_orders WHERE deleted_at IS NOT NULL)",
+        "DELETE FROM custom_order_services WHERE order_id NOT IN (SELECT id FROM custom_orders) OR order_id IN (SELECT id FROM custom_orders WHERE deleted_at IS NOT NULL)",
+        "DELETE FROM service_order_parts WHERE order_id NOT IN (SELECT id FROM service_orders) OR order_id IN (SELECT id FROM service_orders WHERE deleted_at IS NOT NULL)",
+        "DELETE FROM service_order_labour WHERE order_id NOT IN (SELECT id FROM service_orders) OR order_id IN (SELECT id FROM service_orders WHERE deleted_at IS NOT NULL)",
+        "DELETE FROM service_order_status_log WHERE order_id NOT IN (SELECT id FROM service_orders) OR order_id IN (SELECT id FROM service_orders WHERE deleted_at IS NOT NULL)",
+        "DELETE FROM product_unit_conversions WHERE product_id NOT IN (SELECT id FROM products) OR product_id IN (SELECT id FROM products WHERE deleted_at IS NOT NULL)",
         "DELETE FROM voucher_items WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY voucher_id, COALESCE(product_id, ''), COALESCE(service_id, ''), COALESCE(description, ''), rate, final_quantity, amount ORDER BY id DESC) as rn FROM voucher_items) WHERE rn > 1)",
         "DELETE FROM stock_movements WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY voucher_id, product_id, movement_type, quantity, rate, amount ORDER BY id DESC) as rn FROM stock_movements) WHERE rn > 1)",
         "DELETE FROM journal_entries WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY voucher_id, account_id, debit, credit, COALESCE(narration, '') ORDER BY id DESC) as rn FROM journal_entries) WHERE rn > 1)",
+        "DELETE FROM product_unit_conversions WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY product_id, unit_id ORDER BY id DESC) as rn FROM product_unit_conversions) WHERE rn > 1)",
     ];
     for sql in cleanups {
         let _ = conn.execute(sql, ()).await;
@@ -494,6 +518,28 @@ async fn prune_remote_child_rows(
                     "DELETE FROM {} WHERE order_id IN ({}) AND id NOT IN ({})",
                     table,
                     chunk_list,
+                    quote_sql_list(&local_pks.into_iter().collect::<Vec<_>>())
+                );
+                let _ = conn.execute(&del_sql, ()).await;
+            }
+        } else if table == "product_unit_conversions" {
+            let local_pks: HashSet<String> = sqlx::query_scalar::<_, String>(&format!(
+                "SELECT id FROM product_unit_conversions WHERE product_id IN ({})",
+                chunk_list
+            ))
+            .fetch_all(&mut *local_conn)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
+            if local_pks.is_empty() {
+                let del_sql = format!("DELETE FROM product_unit_conversions WHERE product_id IN ({})", chunk_list);
+                let _ = conn.execute(&del_sql, ()).await;
+            } else {
+                let del_sql = format!(
+                    "DELETE FROM product_unit_conversions WHERE product_id IN ({}) AND id NOT IN ({})",
+                    table,
                     quote_sql_list(&local_pks.into_iter().collect::<Vec<_>>())
                 );
                 let _ = conn.execute(&del_sql, ()).await;
@@ -566,6 +612,18 @@ async fn prune_local_child_rows(
                 );
                 let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
             }
+        } else if table == "product_unit_conversions" {
+            if pulled_child_pks.is_empty() {
+                let del_sql = format!("DELETE FROM product_unit_conversions WHERE product_id IN ({})", chunk_list);
+                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
+            } else {
+                let del_sql = format!(
+                    "DELETE FROM product_unit_conversions WHERE product_id IN ({}) AND id NOT IN ({})",
+                    chunk_list,
+                    quote_sql_list(&pulled_child_pks.iter().cloned().collect::<Vec<_>>())
+                );
+                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
+            }
         } else {
             if pulled_child_pks.is_empty() {
                 let del_sql = format!("DELETE FROM {} WHERE voucher_id IN ({})", table, chunk_list);
@@ -589,6 +647,7 @@ fn get_child_parent_ids<'a>(
     vids: &'a [String],
     co_ids: &'a [String],
     so_ids: &'a [String],
+    p_ids: &'a [String],
 ) -> &'a [String] {
     if table == "voucher_items"
         || table == "journal_entries"
@@ -606,6 +665,8 @@ fn get_child_parent_ids<'a>(
         || table == "service_order_status_log"
     {
         so_ids
+    } else if table == "product_unit_conversions" {
+        p_ids
     } else {
         &[]
     }
@@ -787,7 +848,8 @@ pub async fn bootstrap_cloud_schema(url: &str, token: &str) -> Result<String, St
             below_rate    REAL DEFAULT 0,
             above_rate    REAL DEFAULT 0,
             is_active     INTEGER DEFAULT 1,
-            created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+            created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
         )"#,
         r#"CREATE TABLE IF NOT EXISTS product_groups (
             id TEXT PRIMARY KEY,
@@ -931,7 +993,8 @@ pub async fn bootstrap_cloud_schema(url: &str, token: &str) -> Result<String, St
             name        TEXT NOT NULL UNIQUE,
             description TEXT,
             is_active   INTEGER DEFAULT 1,
-            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
         )"#,
         r#"CREATE TABLE IF NOT EXISTS vouchers (
             id TEXT PRIMARY KEY,
@@ -1108,7 +1171,8 @@ pub async fn bootstrap_cloud_schema(url: &str, token: &str) -> Result<String, St
             name TEXT UNIQUE NOT NULL,
             is_builtin INTEGER DEFAULT 0,
             permissions TEXT NOT NULL DEFAULT '{}',
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )"#,
         r#"CREATE TABLE IF NOT EXISTS user_permissions (
             user_id TEXT PRIMARY KEY,
@@ -1145,6 +1209,182 @@ pub async fn bootstrap_cloud_schema(url: &str, token: &str) -> Result<String, St
             display_order INTEGER NOT NULL,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS invoice_templates (
+            id TEXT PRIMARY KEY,
+            template_number TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT,
+            voucher_type TEXT NOT NULL,
+            template_format TEXT NOT NULL,
+            design_mode TEXT NOT NULL,
+            layout_config TEXT,
+            header_html TEXT,
+            body_html TEXT,
+            footer_html TEXT,
+            styles_css TEXT,
+            show_logo INTEGER DEFAULT 1,
+            show_company_address INTEGER DEFAULT 1,
+            show_party_name INTEGER DEFAULT 1,
+            show_party_address INTEGER DEFAULT 1,
+            table_row_padding INTEGER DEFAULT 8,
+            show_bank_details INTEGER DEFAULT 1,
+            show_gstin INTEGER DEFAULT 1,
+            show_item_images INTEGER DEFAULT 0,
+            show_item_hsn INTEGER DEFAULT 0,
+            show_qr_code INTEGER DEFAULT 0,
+            show_signature INTEGER DEFAULT 1,
+            show_terms INTEGER DEFAULT 1,
+            show_less_column INTEGER DEFAULT 1,
+            show_discount_column INTEGER DEFAULT 0,
+            show_amount_column INTEGER DEFAULT 1,
+            show_balance_section INTEGER DEFAULT 1,
+            show_freight_charge INTEGER DEFAULT 1,
+            auto_print INTEGER DEFAULT 0,
+            copies INTEGER DEFAULT 1,
+            is_default INTEGER DEFAULT 0,
+            is_active INTEGER DEFAULT 1,
+            letterhead_data TEXT,
+            use_letterhead INTEGER DEFAULT 0,
+            letterhead_margin_top REAL DEFAULT 45.0,
+            letterhead_margin_bottom REAL DEFAULT 25.0,
+            header_title TEXT,
+            bill_note TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS custom_orders (
+            id                  TEXT PRIMARY KEY,
+            order_no            TEXT UNIQUE NOT NULL,
+            order_date          DATE NOT NULL,
+            delivery_date       DATE,
+            customer_id         TEXT NOT NULL,
+            status              TEXT DEFAULT 'pending',
+            finished_item_name  TEXT NOT NULL,
+            finished_item_qty   REAL DEFAULT 1,
+            finished_item_unit  TEXT,
+            sale_price          REAL DEFAULT 0,
+            advance_amount      REAL DEFAULT 0,
+            advance_voucher_id  TEXT,
+            total_material_cost REAL DEFAULT 0,
+            total_purchase_cost REAL DEFAULT 0,
+            total_service_cost  REAL DEFAULT 0,
+            total_job_cost      REAL DEFAULT 0,
+            final_invoice_id    TEXT,
+            reference           TEXT,
+            narration           TEXT,
+            created_by          TEXT,
+            created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+            deleted_at          DATETIME,
+            FOREIGN KEY (customer_id) REFERENCES chart_of_accounts(id)
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS custom_order_materials (
+            id               TEXT PRIMARY KEY,
+            order_id         TEXT NOT NULL,
+            product_id       TEXT NOT NULL,
+            description      TEXT,
+            quantity         REAL NOT NULL,
+            unit_id          TEXT NOT NULL,
+            rate             REAL NOT NULL,
+            amount           REAL NOT NULL,
+            stock_journal_id TEXT,
+            created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (order_id)   REFERENCES custom_orders(id) ON DELETE CASCADE,
+            FOREIGN KEY (product_id) REFERENCES products(id),
+            FOREIGN KEY (unit_id)    REFERENCES units(id)
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS custom_order_purchases (
+            id              TEXT PRIMARY KEY,
+            order_id        TEXT NOT NULL,
+            description     TEXT NOT NULL,
+            supplier_id     TEXT,
+            quantity        REAL NOT NULL DEFAULT 1,
+            unit_id         TEXT,
+            rate            REAL NOT NULL DEFAULT 0,
+            amount          REAL NOT NULL,
+            expense_account TEXT,
+            purchase_date   DATE,
+            voucher_id      TEXT,
+            created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (order_id) REFERENCES custom_orders(id) ON DELETE CASCADE
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS custom_order_services (
+            id              TEXT PRIMARY KEY,
+            order_id        TEXT NOT NULL,
+            service_name    TEXT NOT NULL,
+            service_cost    REAL NOT NULL,
+            service_account TEXT,
+            notes           TEXT,
+            created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (order_id) REFERENCES custom_orders(id) ON DELETE CASCADE
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS service_orders (
+            id                   TEXT PRIMARY KEY,
+            order_no             TEXT UNIQUE NOT NULL,
+            order_date           DATE NOT NULL,
+            expected_date        DATE,
+            customer_id          TEXT NOT NULL,
+            device_brand         TEXT,
+            device_model         TEXT,
+            device_imei          TEXT,
+            device_color         TEXT,
+            device_condition     TEXT,
+            security_pin_pattern TEXT,
+            complaint            TEXT NOT NULL,
+            technician_notes     TEXT,
+            assigned_to          TEXT,
+            commission_type      TEXT DEFAULT 'percentage',
+            commission_rate      REAL DEFAULT 0,
+            commission_amount    REAL DEFAULT 0,
+            estimated_cost       REAL DEFAULT 0,
+            advance_amount       REAL DEFAULT 0,
+            advance_voucher_id   TEXT,
+            total_parts_cost     REAL DEFAULT 0,
+            total_parts_billed   REAL DEFAULT 0,
+            total_labour_cost    REAL DEFAULT 0,
+            discount_rate        REAL DEFAULT 0,
+            discount_amount      REAL DEFAULT 0,
+            total_amount         REAL DEFAULT 0,
+            final_invoice_id     TEXT,
+            final_invoice_no     TEXT,
+            status               TEXT DEFAULT 'pending',
+            created_by           TEXT,
+            created_at           DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at           DATETIME DEFAULT CURRENT_TIMESTAMP,
+            deleted_at           DATETIME,
+            FOREIGN KEY (customer_id) REFERENCES chart_of_accounts(id),
+            FOREIGN KEY (assigned_to) REFERENCES employees(id)
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS service_order_parts (
+            id               TEXT PRIMARY KEY,
+            order_id         TEXT NOT NULL,
+            product_id       TEXT NOT NULL,
+            quantity         REAL NOT NULL,
+            cost_price       REAL NOT NULL,
+            billed_price     REAL NOT NULL,
+            stock_journal_id TEXT,
+            created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (order_id)   REFERENCES service_orders(id) ON DELETE CASCADE,
+            FOREIGN KEY (product_id) REFERENCES products(id)
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS service_order_labour (
+            id          TEXT PRIMARY KEY,
+            order_id    TEXT NOT NULL,
+            description TEXT NOT NULL,
+            amount      REAL NOT NULL,
+            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (order_id) REFERENCES service_orders(id) ON DELETE CASCADE
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS service_order_status_log (
+            id         TEXT PRIMARY KEY,
+            order_id   TEXT NOT NULL,
+            old_status TEXT,
+            new_status TEXT NOT NULL,
+            notes      TEXT,
+            changed_by TEXT,
+            changed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (order_id) REFERENCES service_orders(id) ON DELETE CASCADE
         )"#,
     ];
 
@@ -1229,6 +1469,88 @@ async fn promote_provisional_vouchers(
         .await;
 
         println!("[CloudSync] Promoted provisional voucher {} -> {}", old_no, new_no);
+        promoted += 1;
+    }
+
+    // Promote provisional custom orders
+    let co_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, order_no
+         FROM custom_orders
+         WHERE order_no LIKE 'TMP-%'
+         ORDER BY created_at ASC, id ASC",
+    )
+    .fetch_all(&mut *local_conn)
+    .await
+    .unwrap_or_default();
+
+    for (id, old_no) in co_rows {
+        let Some(seed) = fetch_local_seq_seed(&mut *local_conn, "custom_order").await else {
+            continue;
+        };
+
+        let (allocated_num, new_no) =
+            reserve_next_cloud_number_conn(conn, &seed, "custom_order").await?;
+
+        sqlx::query(
+            "UPDATE custom_orders
+             SET order_no = ?, updated_at = datetime('now', '+1 second')
+             WHERE id = ?",
+        )
+        .bind(&new_no)
+        .bind(&id)
+        .execute(&mut *local_conn)
+        .await
+        .map_err(|e| format!("Failed to promote custom order {} to {}: {}", old_no, new_no, e))?;
+
+        let _ = sqlx::query(
+            "UPDATE voucher_sequences SET next_number = MAX(next_number, ?) WHERE voucher_type = 'custom_order'",
+        )
+        .bind(allocated_num + 1)
+        .execute(&mut *local_conn)
+        .await;
+
+        println!("[CloudSync] Promoted provisional custom order {} -> {}", old_no, new_no);
+        promoted += 1;
+    }
+
+    // Promote provisional service orders
+    let so_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, order_no
+         FROM service_orders
+         WHERE order_no LIKE 'TMP-%'
+         ORDER BY created_at ASC, id ASC",
+    )
+    .fetch_all(&mut *local_conn)
+    .await
+    .unwrap_or_default();
+
+    for (id, old_no) in so_rows {
+        let Some(seed) = fetch_local_seq_seed(&mut *local_conn, "service_order").await else {
+            continue;
+        };
+
+        let (allocated_num, new_no) =
+            reserve_next_cloud_number_conn(conn, &seed, "service_order").await?;
+
+        sqlx::query(
+            "UPDATE service_orders
+             SET order_no = ?, updated_at = datetime('now', '+1 second')
+             WHERE id = ?",
+        )
+        .bind(&new_no)
+        .bind(&id)
+        .execute(&mut *local_conn)
+        .await
+        .map_err(|e| format!("Failed to promote service order {} to {}: {}", old_no, new_no, e))?;
+
+        let _ = sqlx::query(
+            "UPDATE voucher_sequences SET next_number = MAX(next_number, ?) WHERE voucher_type = 'service_order'",
+        )
+        .bind(allocated_num + 1)
+        .execute(&mut *local_conn)
+        .await;
+
+        println!("[CloudSync] Promoted provisional service order {} -> {}", old_no, new_no);
         promoted += 1;
     }
 
@@ -1574,6 +1896,8 @@ async fn sync_company_with_conn(
     let mut pulled_custom_order_ids: Vec<String> = Vec::new();
     let mut pushed_service_order_ids: Vec<String> = Vec::new();
     let mut pulled_service_order_ids: Vec<String> = Vec::new();
+    let mut pushed_product_ids: Vec<String> = Vec::new();
+    let mut pulled_product_ids: Vec<String> = Vec::new();
     let safe_last_sync = last_synced_at.map(|s| s.trim().replace('\'', ""));
 
     // Ensure remote changelog exists
@@ -1873,7 +2197,8 @@ async fn sync_company_with_conn(
         let is_service_order_child = *table == "service_order_parts"
             || *table == "service_order_labour"
             || *table == "service_order_status_log";
-        let is_child_table = is_voucher_child || is_custom_order_child || is_service_order_child;
+        let is_product_child = *table == "product_unit_conversions";
+        let is_child_table = is_voucher_child || is_custom_order_child || is_service_order_child || is_product_child;
 
         // Reconcile missing PKs if local_count != remote_count
         // NOTE: Child tables are strictly reconciled via their parent entities to prevent resurrecting deleted/orphan child rows.
@@ -1936,6 +2261,7 @@ async fn sync_company_with_conn(
         let id_col_idx = col_names.iter().position(|c| c == "id");
         let vno_col_idx = col_names.iter().position(|c| c == "voucher_no");
         let vtype_col_idx = col_names.iter().position(|c| c == "voucher_type");
+        let ono_col_idx = col_names.iter().position(|c| c == "order_no");
         let upsert_sql = build_upsert_sql(table, &col_names, pk_col);
         let fallback_replace_sql = if !has_cascade_children(table) {
             Some(format!(
@@ -1950,7 +2276,13 @@ async fn sync_company_with_conn(
 
         // ── 5. PUSH: Local -> Turso Cloud (skipped in pull_only initial join mode)
         if !pull_only {
-            let pushed_parent_ids = get_child_parent_ids(table, &pushed_voucher_ids, &pushed_custom_order_ids, &pushed_service_order_ids);
+            let pushed_parent_ids = get_child_parent_ids(
+                table,
+                &pushed_voucher_ids,
+                &pushed_custom_order_ids,
+                &pushed_service_order_ids,
+                &pushed_product_ids,
+            );
             if is_child_table && !pushed_parent_ids.is_empty() {
                 let _ = prune_remote_child_rows(table, pushed_parent_ids, &mut *local_conn, conn).await;
             }
@@ -1972,6 +2304,8 @@ async fn sync_company_with_conn(
                             conds.push(format!("(payment_voucher_id IN ({0}) OR invoice_voucher_id IN ({0}))", quote_sql_list(pushed_parent_ids)));
                         } else if is_custom_order_child || is_service_order_child {
                             conds.push(format!("order_id IN ({})", quote_sql_list(pushed_parent_ids)));
+                        } else if is_product_child {
+                            conds.push(format!("product_id IN ({})", quote_sql_list(pushed_parent_ids)));
                         } else {
                             conds.push(format!("voucher_id IN ({})", quote_sql_list(pushed_parent_ids)));
                         }
@@ -2082,16 +2416,70 @@ async fn sync_company_with_conn(
                                     }
                                 }
                             }
+                        } else if *table == "products" {
+                            if let Some(id_i) = id_col_idx {
+                                if let libsql::Value::Text(loc_id) = &values[id_i] {
+                                    pushed_product_ids.push(loc_id.clone());
+                                }
+                            }
                         } else if *table == "custom_orders" {
                             if let Some(id_i) = id_col_idx {
                                 if let libsql::Value::Text(loc_id) = &values[id_i] {
                                     pushed_custom_order_ids.push(loc_id.clone());
                                 }
                             }
+                            if let (Some(id_i), Some(ono_i)) = (id_col_idx, col_names.iter().position(|c| c == "order_no")) {
+                                if let (libsql::Value::Text(loc_id), libsql::Value::Text(loc_ono)) = (&values[id_i], &values[ono_i]) {
+                                    let conflict = match conn.query(
+                                        "SELECT id FROM custom_orders WHERE order_no = ? AND id != ? LIMIT 1",
+                                        vec![libsql::Value::Text(loc_ono.clone()), libsql::Value::Text(loc_id.clone())],
+                                    ).await {
+                                        Ok(mut cr) => matches!(cr.next().await, Ok(Some(_))),
+                                        Err(_) => false,
+                                    };
+                                    if conflict {
+                                        if let Some(seed) = fetch_local_seq_seed(&mut *local_conn, "custom_order").await {
+                                            if let Ok((_, new_no)) = reserve_next_cloud_number_conn(conn, &seed, "custom_order").await {
+                                                let _ = sqlx::query("UPDATE custom_orders SET order_no = ? WHERE id = ?")
+                                                    .bind(&new_no)
+                                                    .bind(loc_id)
+                                                    .execute(&mut *local_conn)
+                                                    .await;
+                                                println!("[CloudSync] Resolved custom_order collision on push: {} -> {}", loc_ono, new_no);
+                                                values[ono_i] = libsql::Value::Text(new_no);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         } else if *table == "service_orders" {
                             if let Some(id_i) = id_col_idx {
                                 if let libsql::Value::Text(loc_id) = &values[id_i] {
                                     pushed_service_order_ids.push(loc_id.clone());
+                                }
+                            }
+                            if let (Some(id_i), Some(ono_i)) = (id_col_idx, col_names.iter().position(|c| c == "order_no")) {
+                                if let (libsql::Value::Text(loc_id), libsql::Value::Text(loc_ono)) = (&values[id_i], &values[ono_i]) {
+                                    let conflict = match conn.query(
+                                        "SELECT id FROM service_orders WHERE order_no = ? AND id != ? LIMIT 1",
+                                        vec![libsql::Value::Text(loc_ono.clone()), libsql::Value::Text(loc_id.clone())],
+                                    ).await {
+                                        Ok(mut cr) => matches!(cr.next().await, Ok(Some(_))),
+                                        Err(_) => false,
+                                    };
+                                    if conflict {
+                                        if let Some(seed) = fetch_local_seq_seed(&mut *local_conn, "service_order").await {
+                                            if let Ok((_, new_no)) = reserve_next_cloud_number_conn(conn, &seed, "service_order").await {
+                                                let _ = sqlx::query("UPDATE service_orders SET order_no = ? WHERE id = ?")
+                                                    .bind(&new_no)
+                                                    .bind(loc_id)
+                                                    .execute(&mut *local_conn)
+                                                    .await;
+                                                println!("[CloudSync] Resolved service_order collision on push: {} -> {}", loc_ono, new_no);
+                                                values[ono_i] = libsql::Value::Text(new_no);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2145,7 +2533,13 @@ async fn sync_company_with_conn(
         // ── 6. PULL: Turso Cloud -> Local
         // Skip remote queries entirely for tables with no remote changelog entries,
         // matching row counts, and no pulled parent vouchers.
-        let pulled_parent_ids = get_child_parent_ids(table, &pulled_voucher_ids, &pulled_custom_order_ids, &pulled_service_order_ids);
+        let pulled_parent_ids = get_child_parent_ids(
+            table,
+            &pulled_voucher_ids,
+            &pulled_custom_order_ids,
+            &pulled_service_order_ids,
+            &pulled_product_ids,
+        );
         let should_pull = pull_only
             || safe_last_sync.is_none()
             || last_remote_seq == 0
@@ -2176,6 +2570,8 @@ async fn sync_company_with_conn(
                         conds.push(format!("(payment_voucher_id IN ({0}) OR invoice_voucher_id IN ({0}))", quote_sql_list(pulled_parent_ids)));
                     } else if is_custom_order_child || is_service_order_child {
                         conds.push(format!("order_id IN ({})", quote_sql_list(pulled_parent_ids)));
+                    } else if is_product_child {
+                        conds.push(format!("product_id IN ({})", quote_sql_list(pulled_parent_ids)));
                     } else {
                         conds.push(format!("voucher_id IN ({})", quote_sql_list(pulled_parent_ids)));
                     }
@@ -2242,15 +2638,82 @@ async fn sync_company_with_conn(
                                 }
                             }
                         }
-                    } else if *table == "custom_orders" {
+                    } else if *table == "products" {
                         if let Some(id_i) = id_col_idx {
+                            let rem_id = val_to_string(row.get_value(id_i as i32));
+                            if !rem_id.is_empty() {
+                                pulled_product_ids.push(rem_id);
+                            }
+                        }
+                    } else if *table == "custom_orders" {
+                        if let (Some(id_i), Some(ono_i)) = (id_col_idx, ono_col_idx) {
+                            let rem_id = val_to_string(row.get_value(id_i as i32));
+                            let rem_ono = val_to_string(row.get_value(ono_i as i32));
+                            if !rem_id.is_empty() {
+                                pulled_custom_order_ids.push(rem_id.clone());
+                            }
+                            if !rem_id.is_empty() && !rem_ono.is_empty() {
+                                if let Ok(Some(loc_id)) = sqlx::query_scalar::<_, String>(
+                                    "SELECT id FROM custom_orders WHERE order_no = ? AND id != ? LIMIT 1",
+                                )
+                                .bind(&rem_ono)
+                                .bind(&rem_id)
+                                .fetch_optional(&mut *local_conn)
+                                .await
+                                {
+                                    let short_id = &loc_id[..loc_id.len().min(6)];
+                                    let parked = format!("TMP-{}-{}", rem_ono, short_id);
+                                    let _ = sqlx::query(
+                                        "UPDATE custom_orders SET order_no = ?, updated_at = datetime('now', '+1 second') WHERE id = ?",
+                                    )
+                                    .bind(&parked)
+                                    .bind(&loc_id)
+                                    .execute(&mut *local_conn)
+                                    .await;
+                                    println!(
+                                        "[CloudSync] Parked colliding local custom_order {} as {} before pull",
+                                        loc_id, parked
+                                    );
+                                }
+                            }
+                        } else if let Some(id_i) = id_col_idx {
                             let rem_id = val_to_string(row.get_value(id_i as i32));
                             if !rem_id.is_empty() {
                                 pulled_custom_order_ids.push(rem_id);
                             }
                         }
                     } else if *table == "service_orders" {
-                        if let Some(id_i) = id_col_idx {
+                        if let (Some(id_i), Some(ono_i)) = (id_col_idx, ono_col_idx) {
+                            let rem_id = val_to_string(row.get_value(id_i as i32));
+                            let rem_ono = val_to_string(row.get_value(ono_i as i32));
+                            if !rem_id.is_empty() {
+                                pulled_service_order_ids.push(rem_id.clone());
+                            }
+                            if !rem_id.is_empty() && !rem_ono.is_empty() {
+                                if let Ok(Some(loc_id)) = sqlx::query_scalar::<_, String>(
+                                    "SELECT id FROM service_orders WHERE order_no = ? AND id != ? LIMIT 1",
+                                )
+                                .bind(&rem_ono)
+                                .bind(&rem_id)
+                                .fetch_optional(&mut *local_conn)
+                                .await
+                                {
+                                    let short_id = &loc_id[..loc_id.len().min(6)];
+                                    let parked = format!("TMP-{}-{}", rem_ono, short_id);
+                                    let _ = sqlx::query(
+                                        "UPDATE service_orders SET order_no = ?, updated_at = datetime('now', '+1 second') WHERE id = ?",
+                                    )
+                                    .bind(&parked)
+                                    .bind(&loc_id)
+                                    .execute(&mut *local_conn)
+                                    .await;
+                                    println!(
+                                        "[CloudSync] Parked colliding local service_order {} as {} before pull",
+                                        loc_id, parked
+                                    );
+                                }
+                            }
+                        } else if let Some(id_i) = id_col_idx {
                             let rem_id = val_to_string(row.get_value(id_i as i32));
                             if !rem_id.is_empty() {
                                 pulled_service_order_ids.push(rem_id);
@@ -2312,7 +2775,13 @@ async fn sync_company_with_conn(
                 }
 
                 if is_child_table {
-                    let pulled_parent_ids = get_child_parent_ids(table, &pulled_voucher_ids, &pulled_custom_order_ids, &pulled_service_order_ids);
+                    let pulled_parent_ids = get_child_parent_ids(
+            table,
+            &pulled_voucher_ids,
+            &pulled_custom_order_ids,
+            &pulled_service_order_ids,
+            &pulled_product_ids,
+        );
                     if !pulled_parent_ids.is_empty() {
                         let _ = prune_local_child_rows(table, pulled_parent_ids, &pulled_child_pks, &mut *local_conn).await;
                     }

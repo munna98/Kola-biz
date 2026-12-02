@@ -197,7 +197,7 @@ async fn insert_material_with_stock_journal(
 
     if existing_voucher.is_some() {
         sqlx::query(
-            "UPDATE vouchers SET voucher_date = ?, total_amount = ?, grand_total = ?, narration = ?, status = 'posted', deleted_at = NULL WHERE id = ?"
+            "UPDATE vouchers SET voucher_date = ?, total_amount = ?, grand_total = ?, narration = ?, status = 'posted', deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
         )
         .bind(order_date)
         .bind(mat.amount)
@@ -349,7 +349,7 @@ async fn reverse_stock_journals_for_order(
             .execute(&mut **tx)
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+        sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(sj_id)
             .execute(&mut **tx)
             .await
@@ -440,7 +440,7 @@ async fn insert_purchase_with_journal_entry(
 
         if existing_voucher.is_some() {
             sqlx::query(
-                "UPDATE vouchers SET voucher_date = ?, party_id = ?, party_type = ?, total_amount = ?, grand_total = ?, narration = ?, status = 'posted', deleted_at = NULL WHERE id = ?"
+                "UPDATE vouchers SET voucher_date = ?, party_id = ?, party_type = ?, total_amount = ?, grand_total = ?, narration = ?, status = 'posted', deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
             )
             .bind(purchase_date)
             .bind(&party_id)
@@ -503,7 +503,7 @@ async fn insert_purchase_with_journal_entry(
 
         journal_voucher_id = Some(j_id);
     } else if let Some((existing_id, _)) = existing_voucher {
-        let _ = sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+        let _ = sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(existing_id)
             .execute(&mut **tx)
             .await;
@@ -550,7 +550,7 @@ async fn reverse_order_purchases_journals(
             .execute(&mut **tx)
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+        sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(&v_id)
             .execute(&mut **tx)
             .await
@@ -972,7 +972,7 @@ pub async fn update_custom_order(
     // Delete any excess existing material vouchers if material count was reduced
     if existing_material_vouchers.len() > data.materials.len() {
         for (unused_id, _) in &existing_material_vouchers[data.materials.len()..] {
-            sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+            sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                 .bind(unused_id)
                 .execute(&mut *tx)
                 .await
@@ -993,7 +993,7 @@ pub async fn update_custom_order(
     // Delete any excess existing purchase vouchers if purchase count was reduced
     if existing_purchase_vouchers.len() > data.purchases.len() {
         for (unused_id, _) in &existing_purchase_vouchers[data.purchases.len()..] {
-            sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+            sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                 .bind(unused_id)
                 .execute(&mut *tx)
                 .await
@@ -1132,7 +1132,7 @@ pub async fn delete_custom_order(
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     reverse_stock_journals_for_order(&mut tx, &id).await?;
     reverse_order_purchases_journals(&mut tx, &id).await?;
-    sqlx::query("UPDATE custom_orders SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+    sqlx::query("UPDATE custom_orders SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
 
     tx.commit().await.map_err(|e| e.to_string())?;

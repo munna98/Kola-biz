@@ -244,7 +244,7 @@ async fn insert_part_with_stock_journal(
 
     if existing_voucher.is_some() {
         sqlx::query(
-            "UPDATE vouchers SET voucher_date = ?, total_amount = ?, grand_total = ?, narration = ?, status = 'posted', deleted_at = NULL WHERE id = ?"
+            "UPDATE vouchers SET voucher_date = ?, total_amount = ?, grand_total = ?, narration = ?, status = 'posted', deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
         )
         .bind(order_date)
         .bind(cost_amount)
@@ -401,7 +401,7 @@ async fn reverse_parts_stock_journals(
             .execute(&mut **tx)
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+        sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(sj_id)
             .execute(&mut **tx)
             .await
@@ -962,7 +962,7 @@ pub async fn update_service_order(
 
     if existing_vouchers.len() > data.parts.len() {
         for (unused_id, _) in &existing_vouchers[data.parts.len()..] {
-            sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+            sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                 .bind(unused_id)
                 .execute(&mut *tx)
                 .await
@@ -1461,7 +1461,7 @@ pub async fn delete_service_order(
     reverse_parts_stock_journals(&mut tx, &id).await?;
 
     // Soft delete order
-    sqlx::query("UPDATE service_orders SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+    sqlx::query("UPDATE service_orders SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)
         .await

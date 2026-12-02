@@ -560,7 +560,7 @@ pub async fn update_role(
                 }
                 // For other built-in roles: update permissions only, keep name
                 sqlx::query(
-                    "UPDATE user_roles SET permissions = ? WHERE id = ?",
+                    "UPDATE user_roles SET permissions = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                 )
                 .bind(&data.permissions)
                 .bind(&data.id)
@@ -570,7 +570,7 @@ pub async fn update_role(
             } else {
                 // Custom role: allow updating both name and permissions
                 sqlx::query(
-                    "UPDATE user_roles SET name = ?, permissions = ? WHERE id = ?",
+                    "UPDATE user_roles SET name = ?, permissions = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                 )
                 .bind(data.name.trim())
                 .bind(&data.permissions)

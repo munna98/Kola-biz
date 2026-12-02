@@ -1005,7 +1005,6 @@ struct RawDeletedVoucher {
     total_amount: f64,
     grand_total: Option<f64>,
     deleted_at: Option<String>,
-    deleted_by: Option<String>,
     item_count: i64,
 }
 
@@ -1025,7 +1024,6 @@ pub async fn get_deleted_vouchers(
             CAST(COALESCE(v.total_amount, 0) AS REAL) as total_amount,
             CAST(COALESCE(v.grand_total, v.total_amount, 0) AS REAL) as grand_total,
             v.deleted_at,
-            v.deleted_by,
             (SELECT COUNT(*) FROM voucher_items vi WHERE vi.voucher_id = v.id) as item_count
          FROM vouchers v
          LEFT JOIN chart_of_accounts coa ON v.party_id = coa.id
@@ -1061,7 +1059,7 @@ pub async fn get_deleted_vouchers(
                 total_amount: r.total_amount,
                 grand_total: r.grand_total,
                 deleted_at: r.deleted_at,
-                deleted_by: r.deleted_by,
+                deleted_by: None,
                 item_count: r.item_count,
             }
         })
@@ -1239,7 +1237,7 @@ pub async fn restore_voucher(
     // Reactivate the voucher
     sqlx::query(
         "UPDATE vouchers 
-         SET voucher_no = ?, deleted_at = NULL, deleted_by = NULL, status = 'posted' 
+         SET voucher_no = ?, deleted_at = NULL, status = 'posted', updated_at = CURRENT_TIMESTAMP 
          WHERE id = ?"
     )
     .bind(&target_no)

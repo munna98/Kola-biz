@@ -561,7 +561,7 @@ async fn has_any_units(tx: &mut Transaction<'_, Sqlite>) -> Result<bool, String>
 }
 
 async fn clear_default_unit(tx: &mut Transaction<'_, Sqlite>) -> Result<(), String> {
-    sqlx::query("UPDATE units SET is_default = 0")
+    sqlx::query("UPDATE units SET is_default = 0, updated_at = CURRENT_TIMESTAMP")
         .execute(&mut **tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -578,7 +578,7 @@ async fn ensure_default_unit(tx: &mut Transaction<'_, Sqlite>) -> Result<(), Str
     if default_count == 0 {
         sqlx::query(
             "UPDATE units
-             SET is_default = 1
+             SET is_default = 1, updated_at = CURRENT_TIMESTAMP
              WHERE id = (SELECT id FROM units ORDER BY name ASC LIMIT 1)",
         )
         .execute(&mut **tx)
@@ -829,6 +829,16 @@ async fn replace_product_unit_conversions(
         conversions,
     );
 
+    let existing_ids: std::collections::HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT unit_id, id FROM product_unit_conversions WHERE product_id = ?",
+    )
+    .bind(product_id)
+    .fetch_all(&mut **tx)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+
     sqlx::query("DELETE FROM product_unit_conversions WHERE product_id = ?")
         .bind(product_id)
         .execute(&mut **tx)
@@ -836,12 +846,17 @@ async fn replace_product_unit_conversions(
         .map_err(|e| e.to_string())?;
 
     for conversion in normalized {
+        let conv_id = existing_ids
+            .get(&conversion.unit_id)
+            .cloned()
+            .unwrap_or_else(|| Uuid::now_v7().to_string());
+
         sqlx::query(
             "INSERT INTO product_unit_conversions (
-                id, product_id, unit_id, factor_to_base, purchase_rate, sales_rate, is_default_sale, is_default_purchase, is_default_report
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                id, product_id, unit_id, factor_to_base, purchase_rate, sales_rate, is_default_sale, is_default_purchase, is_default_report, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
         )
-        .bind(Uuid::now_v7().to_string())
+        .bind(conv_id)
         .bind(product_id)
         .bind(&conversion.unit_id)
         .bind(conversion.factor_to_base)
@@ -1673,6 +1688,11 @@ pub async fn upload_product_image(
     .await
     .map_err(|e| e.to_string())?;
 
+    let _ = sqlx::query("UPDATE products SET updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .bind(&product_id)
+        .execute(&pool)
+        .await;
+
     sqlx::query_as::<_, ProductImage>(
         "SELECT id, product_id, image_path, display_order, created_at FROM product_images WHERE id = ?"
     )
@@ -1746,6 +1766,11 @@ pub async fn delete_product_image(
                 .execute(&pool)
                 .await;
         }
+
+        let _ = sqlx::query("UPDATE products SET updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(&product_id)
+            .execute(&pool)
+            .await;
     }
 
     Ok(())
@@ -1766,6 +1791,13 @@ pub async fn reorder_product_images(
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+    }
+
+    if let Some(first_id) = image_ids.first() {
+        let _ = sqlx::query("UPDATE products SET updated_at = CURRENT_TIMESTAMP WHERE id = (SELECT product_id FROM product_images WHERE id = ?)")
+            .bind(first_id)
+            .execute(&mut *tx)
+            .await;
     }
 
     tx.commit().await.map_err(|e| e.to_string())?;

@@ -90,7 +90,7 @@ pub async fn update_gst_tax_slab(
     let pool = registry.active_pool().await?;
     sqlx::query(
         "UPDATE gst_tax_slabs
-         SET name = ?, is_dynamic = ?, fixed_rate = ?, threshold = ?, below_rate = ?, above_rate = ?
+         SET name = ?, is_dynamic = ?, fixed_rate = ?, threshold = ?, below_rate = ?, above_rate = ?, updated_at = CURRENT_TIMESTAMP
          WHERE id = ?",
     )
     .bind(&input.name)
@@ -137,7 +137,7 @@ pub async fn delete_gst_tax_slab(
     }
 
     // Soft-delete (deactivate)
-    sqlx::query("UPDATE gst_tax_slabs SET is_active = 0 WHERE id = ?")
+    sqlx::query("UPDATE gst_tax_slabs SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&slab_id)
         .execute(&pool)
         .await

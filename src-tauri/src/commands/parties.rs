@@ -273,7 +273,7 @@ pub async fn update_customer(
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
     sqlx::query(
-        "UPDATE customers SET name = ?, email = ?, phone = ?, address_line_1 = ?, address_line_2 = ?, address_line_3 = ?, city = ?, state = ?, postal_code = ?, country = ?, gstin = ?, currency = ?, route_id = ? WHERE id = ?"
+        "UPDATE customers SET name = ?, email = ?, phone = ?, address_line_1 = ?, address_line_2 = ?, address_line_3 = ?, city = ?, state = ?, postal_code = ?, country = ?, gstin = ?, currency = ?, route_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
     )
     .bind(&customer.name)
     .bind(&customer.email)
@@ -345,16 +345,15 @@ pub async fn delete_customer(
         return Err("Cannot delete customer as their account has ledger entries.".to_string());
     }
 
-    sqlx::query("UPDATE customers SET is_active = 0, deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+    sqlx::query("UPDATE customers SET is_active = 0, deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)
         .await
         .map_err(|e| e.to_string())?;
 
     // Delete corresponding account from chart of accounts
-    // Delete corresponding account from chart of accounts
     sqlx::query(
-        "UPDATE chart_of_accounts SET is_active = 0, deleted_at = CURRENT_TIMESTAMP WHERE party_id = ?",
+        "UPDATE chart_of_accounts SET is_active = 0, deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE party_id = ?",
     )
     .bind(&id)
     .execute(&pool)
@@ -383,13 +382,13 @@ pub async fn restore_customer(
     id: String,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
-    sqlx::query("UPDATE customers SET is_active = 1, deleted_at = NULL WHERE id = ?")
+    sqlx::query("UPDATE customers SET is_active = 1, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)
         .await
         .map_err(|e| e.to_string())?;
 
-    sqlx::query("UPDATE chart_of_accounts SET is_active = 1, deleted_at = NULL WHERE party_id = ?")
+    sqlx::query("UPDATE chart_of_accounts SET is_active = 1, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE party_id = ?")
         .bind(&id)
         .execute(&pool)
         .await
@@ -704,7 +703,7 @@ pub async fn update_supplier(
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
     sqlx::query(
-        "UPDATE suppliers SET name = ?, email = ?, phone = ?, address_line_1 = ?, address_line_2 = ?, address_line_3 = ?, city = ?, state = ?, postal_code = ?, country = ?, gstin = ?, currency = ?, route_id = ? WHERE id = ?"
+        "UPDATE suppliers SET name = ?, email = ?, phone = ?, address_line_1 = ?, address_line_2 = ?, address_line_3 = ?, city = ?, state = ?, postal_code = ?, country = ?, gstin = ?, currency = ?, route_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
     )
     .bind(&supplier.name)
     .bind(&supplier.email)
@@ -775,16 +774,15 @@ pub async fn delete_supplier(
         return Err("Cannot delete supplier as their account has ledger entries.".to_string());
     }
 
-    sqlx::query("UPDATE suppliers SET is_active = 0, deleted_at = CURRENT_TIMESTAMP WHERE id = ?")
+    sqlx::query("UPDATE suppliers SET is_active = 0, deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)
         .await
         .map_err(|e| e.to_string())?;
 
     // Delete corresponding account from chart of accounts
-    // Delete corresponding account from chart of accounts
     sqlx::query(
-        "UPDATE chart_of_accounts SET is_active = 0, deleted_at = CURRENT_TIMESTAMP WHERE party_id = ?",
+        "UPDATE chart_of_accounts SET is_active = 0, deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE party_id = ?",
     )
     .bind(&id)
     .execute(&pool)
@@ -813,13 +811,13 @@ pub async fn restore_supplier(
     id: String,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
-    sqlx::query("UPDATE suppliers SET is_active = 1, deleted_at = NULL WHERE id = ?")
+    sqlx::query("UPDATE suppliers SET is_active = 1, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)
         .await
         .map_err(|e| e.to_string())?;
 
-    sqlx::query("UPDATE chart_of_accounts SET is_active = 1, deleted_at = NULL WHERE party_id = ?")
+    sqlx::query("UPDATE chart_of_accounts SET is_active = 1, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE party_id = ?")
         .bind(&id)
         .execute(&pool)
         .await

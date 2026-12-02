@@ -99,14 +99,14 @@ pub async fn set_default_template(
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
     // 1. Unset default for all templates of this type
-    sqlx::query("UPDATE invoice_templates SET is_default = 0 WHERE voucher_type = ?")
+    sqlx::query("UPDATE invoice_templates SET is_default = 0, updated_at = CURRENT_TIMESTAMP WHERE voucher_type = ?")
         .bind(&voucher_type)
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
 
     // 2. Set default for selected template
-    sqlx::query("UPDATE invoice_templates SET is_default = 1 WHERE id = ?")
+    sqlx::query("UPDATE invoice_templates SET is_default = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&template_id)
         .execute(&mut *tx)
         .await
@@ -259,7 +259,7 @@ pub async fn update_template_settings(
     }
 
     // Always update timestamp
-    separated.push("updated_at = DATE('now')");
+    separated.push("updated_at = CURRENT_TIMESTAMP");
 
     query_builder.push(" WHERE id = ");
     query_builder.push_bind(&template_id);
@@ -776,7 +776,7 @@ pub async fn reset_template_to_default(
     }
 
     sqlx::query(
-        "UPDATE invoice_templates SET header_html = ?, body_html = ?, footer_html = ?, styles_css = ? WHERE id = ?"
+        "UPDATE invoice_templates SET header_html = ?, body_html = ?, footer_html = ?, styles_css = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
     )
     .bind(&header)
     .bind(&body)

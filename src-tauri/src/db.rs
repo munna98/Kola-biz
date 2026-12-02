@@ -586,7 +586,8 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Er
             name TEXT UNIQUE NOT NULL,
             is_builtin INTEGER DEFAULT 0,
             permissions TEXT NOT NULL DEFAULT '{}',
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )",
     )
     .execute(pool)
@@ -750,7 +751,8 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Er
             below_rate    REAL DEFAULT 0,
             above_rate    REAL DEFAULT 0,
             is_active     INTEGER DEFAULT 1,
-            created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+            created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
         )",
     )
     .execute(pool)
@@ -1224,7 +1226,8 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Er
             name        TEXT NOT NULL UNIQUE,
             description TEXT,
             is_active   INTEGER DEFAULT 1,
-            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
         )",
     )
     .execute(pool)
@@ -2711,6 +2714,11 @@ pub async fn cleanup_duplicate_child_records(pool: &SqlitePool) {
              ) WHERE rn > 1
          )"
     ).execute(pool).await;
+
+    // Migration: Add updated_at to user_roles, gst_tax_slabs, routes for cloud sync tracking
+    let _ = sqlx::query("ALTER TABLE user_roles ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE gst_tax_slabs ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE routes ADD COLUMN updated_at DATETIME DEFAULT CURRENT_TIMESTAMP").execute(pool).await;
 }
 
 async fn backfill_voucher_sequences(pool: &SqlitePool) -> Result<(), sqlx::Error> {

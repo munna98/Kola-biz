@@ -449,7 +449,7 @@ pub async fn delete_opening_stock(
     // Handle voucher deletion sequence decrement and rename to free the unique constraint
     crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, &id).await?;
 
-    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'opening_stock'")
+    sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'opening_stock'")
         .bind(&id)
         .execute(&mut *tx)
         .await

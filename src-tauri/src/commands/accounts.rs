@@ -599,7 +599,7 @@ pub async fn restore_chart_of_account(
     id: String,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
-    sqlx::query("UPDATE chart_of_accounts SET is_active = 1, deleted_at = NULL WHERE id = ?")
+    sqlx::query("UPDATE chart_of_accounts SET is_active = 1, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)
         .await
@@ -859,7 +859,7 @@ pub async fn delete_account_group(
         ));
     }
 
-    sqlx::query("UPDATE account_groups SET is_active = 0 WHERE id = ?")
+    sqlx::query("UPDATE account_groups SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)
         .await
