@@ -83,6 +83,7 @@ async fn insert_stock_journal_items(
     items: &[CreateStockJournalItem],
     entry_type: &str,
     movement_type: &str,
+    mut existing_sm_ids: Option<&mut std::collections::HashMap<(String, String), std::collections::VecDeque<String>>>,
 ) -> Result<(), String> {
     for item in items {
         let item_id = Uuid::now_v7().to_string();
@@ -113,7 +114,12 @@ async fn insert_stock_journal_items(
         .await
         .map_err(|e| e.to_string())?;
 
-        let movement_id = Uuid::now_v7().to_string();
+        let movement_id = match existing_sm_ids.as_deref_mut() {
+            Some(map) => {
+                crate::db::pop_or_new_stock_movement_id(map, &item.product_id, movement_type)
+            }
+            None => Uuid::now_v7().to_string(),
+        };
         sqlx::query(
             "INSERT INTO stock_movements (id, voucher_id, product_id, movement_type, quantity, count, rate, amount, cost_rate, cost_amount)
              VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
@@ -233,13 +239,15 @@ pub async fn create_stock_journal(
     .await
     .map_err(|e| e.to_string())?;
 
-    insert_stock_journal_items(&mut tx, &voucher_id, &data.source_items, "source", "OUT").await?;
+    insert_stock_journal_items(&mut tx, &voucher_id, &data.source_items, "source", "OUT", None)
+        .await?;
     insert_stock_journal_items(
         &mut tx,
         &voucher_id,
         &data.destination_items,
         "destination",
         "IN",
+        None,
     )
     .await?;
 
@@ -317,6 +325,7 @@ pub async fn update_stock_journal(
     .await
     .map_err(|e| e.to_string())?;
 
+    let mut existing_sm_ids = crate::db::take_existing_stock_movement_ids(&mut tx, &id).await?;
     sqlx::query("DELETE FROM stock_movements WHERE voucher_id = ?")
         .bind(&id)
         .execute(&mut *tx)
@@ -335,13 +344,22 @@ pub async fn update_stock_journal(
         .await
         .map_err(|e| e.to_string())?;
 
-    insert_stock_journal_items(&mut tx, &id, &data.source_items, "source", "OUT").await?;
+    insert_stock_journal_items(
+        &mut tx,
+        &id,
+        &data.source_items,
+        "source",
+        "OUT",
+        Some(&mut existing_sm_ids),
+    )
+    .await?;
     insert_stock_journal_items(
         &mut tx,
         &id,
         &data.destination_items,
         "destination",
         "IN",
+        Some(&mut existing_sm_ids),
     )
     .await?;
 

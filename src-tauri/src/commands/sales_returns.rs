@@ -993,6 +993,7 @@ pub async fn update_sales_return(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+    let mut existing_sm_ids = crate::db::take_existing_stock_movement_ids(&mut tx, &id).await?;
     sqlx::query("DELETE FROM stock_movements WHERE voucher_id = ?")
         .bind(&id)
         .execute(&mut *tx)
@@ -1185,11 +1186,12 @@ pub async fn update_sales_return(
         let cost_rate =
             sales_return_cost_rate(&mut tx, linked_sales_invoice_id.as_deref(), item_id).await?;
         let cost_amount = base_qty * cost_rate;
+        let sm_id = crate::db::pop_or_new_stock_movement_id(&mut existing_sm_ids, item_id, "IN");
         sqlx::query(
             "INSERT INTO stock_movements (id, voucher_id, product_id, movement_type, quantity, count, rate, amount, cost_rate, cost_amount)
              VALUES (?, ?, ?, 'IN', ?, ?, ?, ?, ?, ?)",
         )
-        .bind(Uuid::now_v7().to_string())
+        .bind(&sm_id)
         .bind(&id)
         .bind(&item.product_id)
         .bind(base_qty)

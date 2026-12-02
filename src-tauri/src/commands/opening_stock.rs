@@ -283,7 +283,7 @@ pub async fn update_opening_stock(
     // Update voucher
     sqlx::query(
         "UPDATE vouchers 
-         SET voucher_date = ?, total_amount = ?, narration = ?
+         SET voucher_date = ?, total_amount = ?, narration = ?, updated_at = CURRENT_TIMESTAMP
          WHERE id = ? AND voucher_type = 'opening_stock'",
     )
     .bind(&data.voucher_date)
@@ -301,6 +301,7 @@ pub async fn update_opening_stock(
         .await
         .map_err(|e| e.to_string())?;
 
+    let mut existing_sm_ids = crate::db::take_existing_stock_movement_ids(&mut tx, &id).await?;
     sqlx::query("DELETE FROM stock_movements WHERE voucher_id = ?")
         .bind(&id)
         .execute(&mut *tx)
@@ -344,7 +345,8 @@ pub async fn update_opening_stock(
         .map_err(|e| e.to_string())?;
 
         // Create stock movement (IN type for proper stock calculation)
-        let sm_id = Uuid::now_v7().to_string();
+        let sm_id =
+            crate::db::pop_or_new_stock_movement_id(&mut existing_sm_ids, &item.product_id, "IN");
         sqlx::query(
             "INSERT INTO stock_movements (id, voucher_id, product_id, movement_type, quantity, count, rate, amount, cost_rate, cost_amount)
              VALUES (?, ?, ?, 'IN', ?, 0, ?, ?, ?, ?)"

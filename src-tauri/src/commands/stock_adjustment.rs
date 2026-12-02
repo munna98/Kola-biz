@@ -128,6 +128,7 @@ async fn insert_adjustment_items(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     voucher_id: &str,
     items: &[CreateStockAdjustmentItem],
+    mut existing_sm_ids: Option<&mut std::collections::HashMap<(String, String), std::collections::VecDeque<String>>>,
 ) -> Result<(), String> {
     for item in items {
         let item_id = Uuid::now_v7().to_string();
@@ -174,7 +175,12 @@ async fn insert_adjustment_items(
         .await
         .map_err(|e| e.to_string())?;
 
-        let movement_id = Uuid::now_v7().to_string();
+        let movement_id = match existing_sm_ids.as_deref_mut() {
+            Some(map) => {
+                crate::db::pop_or_new_stock_movement_id(map, &item.product_id, movement_type)
+            }
+            None => Uuid::now_v7().to_string(),
+        };
         sqlx::query(
             "INSERT INTO stock_movements (id, voucher_id, product_id, movement_type, quantity, count, rate, amount, cost_rate, cost_amount)
              VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
@@ -389,7 +395,7 @@ pub async fn create_stock_adjustment(
     .await
     .map_err(|e| e.to_string())?;
 
-    insert_adjustment_items(&mut tx, &voucher_id, &data.items).await?;
+    insert_adjustment_items(&mut tx, &voucher_id, &data.items, None).await?;
     post_adjustment_journal(&mut tx, &voucher_id, &data.items).await?;
 
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -422,6 +428,7 @@ pub async fn update_stock_adjustment(
     .await
     .map_err(|e| e.to_string())?;
 
+    let mut existing_sm_ids = crate::db::take_existing_stock_movement_ids(&mut tx, &id).await?;
     sqlx::query("DELETE FROM stock_movements WHERE voucher_id = ?")
         .bind(&id)
         .execute(&mut *tx)
@@ -440,7 +447,7 @@ pub async fn update_stock_adjustment(
         .await
         .map_err(|e| e.to_string())?;
 
-    insert_adjustment_items(&mut tx, &id, &data.items).await?;
+    insert_adjustment_items(&mut tx, &id, &data.items, Some(&mut existing_sm_ids)).await?;
     post_adjustment_journal(&mut tx, &id, &data.items).await?;
 
     tx.commit().await.map_err(|e| e.to_string())?;

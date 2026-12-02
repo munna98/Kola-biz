@@ -468,6 +468,7 @@ pub async fn update_delivery_note(
         .map_err(|e| e.to_string())?;
 
     // Reverse old stock movements
+    let mut existing_sm_ids = crate::db::take_existing_stock_movement_ids(&mut tx, &id).await?;
     sqlx::query("DELETE FROM stock_movements WHERE voucher_id = ?")
         .bind(&id)
         .execute(&mut *tx)
@@ -498,7 +499,6 @@ pub async fn update_delivery_note(
         if item.item_type == "service" {
             continue;
         }
-        let sm_id = Uuid::now_v7().to_string();
         let qty = item.base_quantity;
         let rate_per_base = if qty > 0.0 {
             item.amount / qty
@@ -507,6 +507,8 @@ pub async fn update_delivery_note(
         };
         let amount = qty * rate_per_base;
         let product_id = item.product_id.as_deref().unwrap_or("");
+        let sm_id =
+            crate::db::pop_or_new_stock_movement_id(&mut existing_sm_ids, product_id, "OUT");
         let cost_rate = get_product_purchase_cost_rate(&mut tx, product_id).await?;
         let cost_amount = qty * cost_rate;
         sqlx::query(

@@ -1525,6 +1525,8 @@ pub async fn update_purchase_invoice(
     }
 
     // ============= DELETE + REINSERT STOCK MOVEMENTS (IN) =============
+    let mut existing_sm_ids =
+        crate::db::take_existing_stock_movement_ids(&mut tx, &voucher_id).await?;
     sqlx::query("DELETE FROM stock_movements WHERE voucher_id = ?")
         .bind(&voucher_id)
         .execute(&mut *tx)
@@ -1534,7 +1536,8 @@ pub async fn update_purchase_invoice(
         if item.item_type == "service" {
             continue;
         } // Services have no stock
-        let sm_id = Uuid::now_v7().to_string();
+        let product_id = item.product_id.as_deref().unwrap_or("");
+        let sm_id = crate::db::pop_or_new_stock_movement_id(&mut existing_sm_ids, product_id, "IN");
         let qty = item.base_quantity;
         let rate_per_base = if qty > 0.0 {
             item.net_amount / qty
@@ -2850,6 +2853,8 @@ pub async fn update_sales_invoice(
     }
 
     // ============= DELETE + REINSERT STOCK MOVEMENTS (OUT) =============
+    let mut existing_sm_ids =
+        crate::db::take_existing_stock_movement_ids(&mut tx, &voucher_id).await?;
     sqlx::query("DELETE FROM stock_movements WHERE voucher_id = ?")
         .bind(&voucher_id)
         .execute(&mut *tx)
@@ -2859,7 +2864,6 @@ pub async fn update_sales_invoice(
         if item.item_type == "service" {
             continue;
         } // Services have no stock
-        let sm_id = Uuid::now_v7().to_string();
         let qty = item.base_quantity;
         let rate_per_base = if qty > 0.0 {
             item.net_amount / qty
@@ -2868,6 +2872,8 @@ pub async fn update_sales_invoice(
         };
         let amount = item.net_amount;
         let product_id = item.product_id.as_deref().unwrap_or("");
+        let sm_id =
+            crate::db::pop_or_new_stock_movement_id(&mut existing_sm_ids, product_id, "OUT");
         let cost_rate = get_product_purchase_cost_rate(&mut tx, product_id).await?;
         let cost_amount = qty * cost_rate;
         sqlx::query(

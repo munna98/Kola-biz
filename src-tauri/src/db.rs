@@ -2872,3 +2872,41 @@ async fn migrate_co_invoices(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// Snapshot existing `stock_movements` row IDs for a voucher keyed by `(product_id, movement_type)`
+/// so editing a voucher preserves stable primary keys across saves and cloud syncs.
+pub async fn take_existing_stock_movement_ids(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    voucher_id: &str,
+) -> Result<std::collections::HashMap<(String, String), std::collections::VecDeque<String>>, String>
+{
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, product_id, movement_type FROM stock_movements WHERE voucher_id = ? ORDER BY rowid ASC",
+    )
+    .bind(voucher_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut map: std::collections::HashMap<(String, String), std::collections::VecDeque<String>> =
+        std::collections::HashMap::new();
+    for (id, product_id, movement_type) in rows {
+        map.entry((product_id, movement_type))
+            .or_default()
+            .push_back(id);
+    }
+    Ok(map)
+}
+
+/// Reuse an existing `stock_movements` ID for `(product_id, movement_type)` if present,
+/// or allocate a fresh UUIDv7 for newly added lines.
+pub fn pop_or_new_stock_movement_id(
+    existing: &mut std::collections::HashMap<(String, String), std::collections::VecDeque<String>>,
+    product_id: &str,
+    movement_type: &str,
+) -> String {
+    existing
+        .get_mut(&(product_id.to_string(), movement_type.to_string()))
+        .and_then(|q| q.pop_front())
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string())
+}
+

@@ -458,8 +458,142 @@ async fn cleanup_remote_duplicate_child_records(conn: &libsql::Connection) {
         "DELETE FROM product_unit_conversions WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY product_id, unit_id ORDER BY id DESC) as rn FROM product_unit_conversions) WHERE rn > 1)",
     ];
     for sql in cleanups {
-        let _ = conn.execute(sql, ()).await;
+        if let Err(e) = conn.execute(sql, ()).await {
+            eprintln!("[CloudSync] Remote cleanup warning ({}): {}", sql, e);
+        }
     }
+}
+
+fn child_parent_col_indices(table: &str, col_names: &[String]) -> Vec<usize> {
+    let target_cols: &[&str] = if table == "payment_allocations" {
+        &["payment_voucher_id", "invoice_voucher_id"]
+    } else if matches!(
+        table,
+        "custom_order_materials"
+            | "custom_order_purchases"
+            | "custom_order_services"
+            | "service_order_parts"
+            | "service_order_labour"
+            | "service_order_status_log"
+    ) {
+        &["order_id"]
+    } else if table == "product_unit_conversions" {
+        &["product_id"]
+    } else if matches!(table, "voucher_items" | "journal_entries" | "stock_movements") {
+        &["voucher_id"]
+    } else {
+        &[]
+    };
+    target_cols
+        .iter()
+        .filter_map(|target| col_names.iter().position(|c| c == target))
+        .collect()
+}
+
+fn child_parent_where_clause(table: &str, chunk_list: &str) -> String {
+    if table == "payment_allocations" {
+        format!(
+            "payment_voucher_id IN ({0}) OR invoice_voucher_id IN ({0})",
+            chunk_list
+        )
+    } else if matches!(
+        table,
+        "custom_order_materials"
+            | "custom_order_purchases"
+            | "custom_order_services"
+            | "service_order_parts"
+            | "service_order_labour"
+            | "service_order_status_log"
+    ) {
+        format!("order_id IN ({})", chunk_list)
+    } else if table == "product_unit_conversions" {
+        format!("product_id IN ({})", chunk_list)
+    } else {
+        format!("voucher_id IN ({})", chunk_list)
+    }
+}
+
+async fn fetch_remote_child_pks_for_parents(
+    table: &str,
+    parent_ids: &[String],
+    conn: &libsql::Connection,
+) -> Result<HashSet<String>, String> {
+    let mut pks = HashSet::new();
+    for chunk in parent_ids.chunks(40) {
+        let chunk_list = quote_sql_list(chunk);
+        let where_clause = child_parent_where_clause(table, &chunk_list);
+        let sql = format!("SELECT CAST(id AS TEXT) FROM {} WHERE {}", table, where_clause);
+        let mut rows = conn
+            .query(&sql, ())
+            .await
+            .map_err(|e| format!("Failed querying remote child PKs on {}: {}", table, e))?;
+        loop {
+            match rows.next().await {
+                Ok(Some(r)) => {
+                    let pk = val_to_string(r.get_value(0));
+                    if !pk.is_empty() {
+                        pks.insert(pk);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(format!(
+                        "Stream error querying remote child PKs on {}: {}",
+                        table, e
+                    ));
+                }
+            }
+        }
+    }
+    Ok(pks)
+}
+
+async fn filter_parents_not_edited_since(
+    table: &str,
+    parent_ids: &[String],
+    sync_started_at: &str,
+    local_conn: &mut sqlx::SqliteConnection,
+) -> Vec<String> {
+    if parent_ids.is_empty() {
+        return Vec::new();
+    }
+    let parent_table = if matches!(
+        table,
+        "custom_order_materials" | "custom_order_purchases" | "custom_order_services"
+    ) {
+        "custom_orders"
+    } else if matches!(
+        table,
+        "service_order_parts" | "service_order_labour" | "service_order_status_log"
+    ) {
+        "service_orders"
+    } else if table == "product_unit_conversions" {
+        "products"
+    } else {
+        "vouchers"
+    };
+
+    let mut concurrent_parents: HashSet<String> = HashSet::new();
+    for chunk in parent_ids.chunks(40) {
+        let sql = format!(
+            "SELECT id FROM {} WHERE id IN ({}) AND updated_at >= ?",
+            parent_table,
+            quote_sql_list(chunk)
+        );
+        if let Ok(ids) = sqlx::query_scalar::<_, String>(&sql)
+            .bind(sync_started_at)
+            .fetch_all(&mut *local_conn)
+            .await
+        {
+            concurrent_parents.extend(ids);
+        }
+    }
+
+    parent_ids
+        .iter()
+        .filter(|id| !concurrent_parents.contains(*id))
+        .cloned()
+        .collect()
 }
 
 async fn prune_remote_child_rows(
@@ -474,100 +608,30 @@ async fn prune_remote_child_rows(
 
     for chunk in pushed_parent_ids.chunks(40) {
         let chunk_list = quote_sql_list(chunk);
-        if table == "payment_allocations" {
-            let local_pks: HashSet<String> = sqlx::query_scalar::<_, String>(&format!(
-                "SELECT id FROM payment_allocations WHERE payment_voucher_id IN ({}) OR invoice_voucher_id IN ({})",
-                chunk_list, chunk_list
-            ))
-            .fetch_all(&mut *local_conn)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let where_clause = child_parent_where_clause(table, &chunk_list);
+        let local_pks: HashSet<String> = sqlx::query_scalar::<_, String>(&format!(
+            "SELECT id FROM {} WHERE {}",
+            table, where_clause
+        ))
+        .fetch_all(&mut *local_conn)
+        .await
+        .map_err(|e| format!("Failed reading local child PKs for {}: {}", table, e))?
+        .into_iter()
+        .collect();
 
-            if local_pks.is_empty() {
-                let del_sql = format!(
-                    "DELETE FROM payment_allocations WHERE payment_voucher_id IN ({}) OR invoice_voucher_id IN ({})",
-                    chunk_list, chunk_list
-                );
-                let _ = conn.execute(&del_sql, ()).await;
-            } else {
-                let del_sql = format!(
-                    "DELETE FROM payment_allocations WHERE (payment_voucher_id IN ({0}) OR invoice_voucher_id IN ({0})) AND id NOT IN ({1})",
-                    chunk_list,
-                    quote_sql_list(&local_pks.into_iter().collect::<Vec<_>>())
-                );
-                let _ = conn.execute(&del_sql, ()).await;
-            }
-        } else if table == "custom_order_materials" || table == "custom_order_purchases" || table == "custom_order_services" || table == "service_order_parts" || table == "service_order_labour" || table == "service_order_status_log" {
-            let local_pks: HashSet<String> = sqlx::query_scalar::<_, String>(&format!(
-                "SELECT id FROM {} WHERE order_id IN ({})",
-                table, chunk_list
-            ))
-            .fetch_all(&mut *local_conn)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-
-            if local_pks.is_empty() {
-                let del_sql = format!("DELETE FROM {} WHERE order_id IN ({})", table, chunk_list);
-                let _ = conn.execute(&del_sql, ()).await;
-            } else {
-                let del_sql = format!(
-                    "DELETE FROM {} WHERE order_id IN ({}) AND id NOT IN ({})",
-                    table,
-                    chunk_list,
-                    quote_sql_list(&local_pks.into_iter().collect::<Vec<_>>())
-                );
-                let _ = conn.execute(&del_sql, ()).await;
-            }
-        } else if table == "product_unit_conversions" {
-            let local_pks: HashSet<String> = sqlx::query_scalar::<_, String>(&format!(
-                "SELECT id FROM product_unit_conversions WHERE product_id IN ({})",
-                chunk_list
-            ))
-            .fetch_all(&mut *local_conn)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-
-            if local_pks.is_empty() {
-                let del_sql = format!("DELETE FROM product_unit_conversions WHERE product_id IN ({})", chunk_list);
-                let _ = conn.execute(&del_sql, ()).await;
-            } else {
-                let del_sql = format!(
-                    "DELETE FROM product_unit_conversions WHERE product_id IN ({}) AND id NOT IN ({})",
-                    table,
-                    quote_sql_list(&local_pks.into_iter().collect::<Vec<_>>())
-                );
-                let _ = conn.execute(&del_sql, ()).await;
-            }
+        let del_sql = if local_pks.is_empty() {
+            format!("DELETE FROM {} WHERE {}", table, where_clause)
         } else {
-            let local_pks: HashSet<String> = sqlx::query_scalar::<_, String>(&format!(
-                "SELECT id FROM {} WHERE voucher_id IN ({})",
-                table, chunk_list
-            ))
-            .fetch_all(&mut *local_conn)
+            format!(
+                "DELETE FROM {} WHERE ({}) AND id NOT IN ({})",
+                table,
+                where_clause,
+                quote_sql_list(&local_pks.into_iter().collect::<Vec<_>>())
+            )
+        };
+        conn.execute(&del_sql, ())
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-
-            if local_pks.is_empty() {
-                let del_sql = format!("DELETE FROM {} WHERE voucher_id IN ({})", table, chunk_list);
-                let _ = conn.execute(&del_sql, ()).await;
-            } else {
-                let del_sql = format!(
-                    "DELETE FROM {} WHERE voucher_id IN ({}) AND id NOT IN ({})",
-                    table,
-                    chunk_list,
-                    quote_sql_list(&local_pks.into_iter().collect::<Vec<_>>())
-                );
-                let _ = conn.execute(&del_sql, ()).await;
-            }
-        }
+            .map_err(|e| format!("Failed pruning remote child rows on {}: {}", table, e))?;
     }
     Ok(())
 }
@@ -582,62 +646,28 @@ async fn prune_local_child_rows(
         return Ok(());
     }
 
+    let kept_pks_list = if pulled_child_pks.is_empty() {
+        None
+    } else {
+        Some(quote_sql_list(
+            &pulled_child_pks.iter().cloned().collect::<Vec<_>>(),
+        ))
+    };
+
     for chunk in pulled_parent_ids.chunks(40) {
         let chunk_list = quote_sql_list(chunk);
-        if table == "payment_allocations" {
-            if pulled_child_pks.is_empty() {
-                let del_sql = format!(
-                    "DELETE FROM payment_allocations WHERE payment_voucher_id IN ({}) OR invoice_voucher_id IN ({})",
-                    chunk_list, chunk_list
-                );
-                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
-            } else {
-                let del_sql = format!(
-                    "DELETE FROM payment_allocations WHERE (payment_voucher_id IN ({0}) OR invoice_voucher_id IN ({0})) AND id NOT IN ({1})",
-                    chunk_list,
-                    quote_sql_list(&pulled_child_pks.iter().cloned().collect::<Vec<_>>())
-                );
-                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
-            }
-        } else if table == "custom_order_materials" || table == "custom_order_purchases" || table == "custom_order_services" || table == "service_order_parts" || table == "service_order_labour" || table == "service_order_status_log" {
-            if pulled_child_pks.is_empty() {
-                let del_sql = format!("DELETE FROM {} WHERE order_id IN ({})", table, chunk_list);
-                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
-            } else {
-                let del_sql = format!(
-                    "DELETE FROM {} WHERE order_id IN ({}) AND id NOT IN ({})",
-                    table,
-                    chunk_list,
-                    quote_sql_list(&pulled_child_pks.iter().cloned().collect::<Vec<_>>())
-                );
-                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
-            }
-        } else if table == "product_unit_conversions" {
-            if pulled_child_pks.is_empty() {
-                let del_sql = format!("DELETE FROM product_unit_conversions WHERE product_id IN ({})", chunk_list);
-                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
-            } else {
-                let del_sql = format!(
-                    "DELETE FROM product_unit_conversions WHERE product_id IN ({}) AND id NOT IN ({})",
-                    chunk_list,
-                    quote_sql_list(&pulled_child_pks.iter().cloned().collect::<Vec<_>>())
-                );
-                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
-            }
-        } else {
-            if pulled_child_pks.is_empty() {
-                let del_sql = format!("DELETE FROM {} WHERE voucher_id IN ({})", table, chunk_list);
-                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
-            } else {
-                let del_sql = format!(
-                    "DELETE FROM {} WHERE voucher_id IN ({}) AND id NOT IN ({})",
-                    table,
-                    chunk_list,
-                    quote_sql_list(&pulled_child_pks.iter().cloned().collect::<Vec<_>>())
-                );
-                let _ = sqlx::query(&del_sql).execute(&mut *local_conn).await;
-            }
-        }
+        let where_clause = child_parent_where_clause(table, &chunk_list);
+        let del_sql = match &kept_pks_list {
+            None => format!("DELETE FROM {} WHERE {}", table, where_clause),
+            Some(kept) => format!(
+                "DELETE FROM {} WHERE ({}) AND id NOT IN ({})",
+                table, where_clause, kept
+            ),
+        };
+        sqlx::query(&del_sql)
+            .execute(&mut *local_conn)
+            .await
+            .map_err(|e| format!("Failed pruning local child rows on {}: {}", table, e))?;
     }
     Ok(())
 }
@@ -1899,6 +1929,10 @@ async fn sync_company_with_conn(
     let mut pushed_product_ids: Vec<String> = Vec::new();
     let mut pulled_product_ids: Vec<String> = Vec::new();
     let safe_last_sync = last_synced_at.map(|s| s.trim().replace('\'', ""));
+    let sync_started_at: String = sqlx::query_scalar("SELECT datetime('now')")
+        .fetch_one(&mut *local_conn)
+        .await
+        .unwrap_or_else(|_| chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string());
 
     // Ensure remote changelog exists
     conn.execute(
@@ -2283,9 +2317,11 @@ async fn sync_company_with_conn(
                 &pushed_service_order_ids,
                 &pushed_product_ids,
             );
-            if is_child_table && !pushed_parent_ids.is_empty() {
-                let _ = prune_remote_child_rows(table, pushed_parent_ids, &mut *local_conn, conn).await;
-            }
+            let child_parent_idxs = if is_child_table {
+                child_parent_col_indices(table, &col_names)
+            } else {
+                Vec::new()
+            };
 
             let push_sql = if let Some(ref last_sync) = safe_last_sync {
                 if extra_push_pks.len() > 200 {
@@ -2330,7 +2366,41 @@ async fn sync_company_with_conn(
 
             match sqlx::query(&push_sql).fetch_all(&mut *local_conn).await {
                 Ok(local_rows) => {
-                    for row in local_rows {
+                    // For child tables, prune stale remote rows for EVERY parent whose children we are
+                    // pushing (including edits that happened concurrently after the parent table step).
+                    let mut prune_ok = true;
+                    if is_child_table {
+                        let mut effective_parent_set: HashSet<String> =
+                            pushed_parent_ids.iter().cloned().collect();
+                        for row in &local_rows {
+                            for &idx in &child_parent_idxs {
+                                if let Ok(Some(pid)) = row.try_get::<Option<String>, _>(idx) {
+                                    if !pid.is_empty() {
+                                        effective_parent_set.insert(pid);
+                                    }
+                                }
+                            }
+                        }
+                        if !effective_parent_set.is_empty() {
+                            let effective_parents: Vec<String> =
+                                effective_parent_set.into_iter().collect();
+                            if let Err(e) = prune_remote_child_rows(
+                                table,
+                                &effective_parents,
+                                &mut *local_conn,
+                                conn,
+                            )
+                            .await
+                            {
+                                sync_errors += 1;
+                                prune_ok = false;
+                                eprintln!("[CloudSync] {}", e);
+                            }
+                        }
+                    }
+
+                    if prune_ok {
+                        for row in local_rows {
                         let mut values: Vec<libsql::Value> = Vec::with_capacity(col_names.len());
                         for (i, _) in col_names.iter().enumerate() {
                             let raw = row.try_get_raw(i).ok();
@@ -2521,6 +2591,7 @@ async fn sync_company_with_conn(
                                 eprintln!("Push error on table {}: {}", table, e);
                             }
                         }
+                        }
                     }
                 }
                 Err(e) => {
@@ -2595,6 +2666,13 @@ async fn sync_company_with_conn(
         };
 
         let mut pulled_child_pks: HashSet<String> = HashSet::new();
+        let mut touched_child_parent_ids: HashSet<String> = HashSet::new();
+        let mut pull_stream_error = false;
+        let pull_child_parent_idxs = if is_child_table {
+            child_parent_col_indices(table, &col_names)
+        } else {
+            Vec::new()
+        };
         match conn.query(&pull_sql, ()).await {
             Ok(mut turso_rows) => {
                 loop {
@@ -2603,6 +2681,7 @@ async fn sync_company_with_conn(
                         Ok(None) => break,
                         Err(e) => {
                             sync_errors += 1;
+                            pull_stream_error = true;
                             eprintln!("Remote pull stream error on table {}: {}", table, e);
                             break;
                         }
@@ -2729,6 +2808,13 @@ async fn sync_company_with_conn(
                                 }
                             }
                         }
+                        for &p_idx in &pull_child_parent_idxs {
+                            if let Ok(p_val) = row.get_value(p_idx as i32) {
+                                if let Some(p_str) = libsql_val_as_pk(&p_val) {
+                                    touched_child_parent_ids.insert(p_str);
+                                }
+                            }
+                        }
                     }
 
                     let mut row_vals: Vec<libsql::Value> = Vec::with_capacity(col_names.len());
@@ -2774,16 +2860,60 @@ async fn sync_company_with_conn(
                     }
                 }
 
-                if is_child_table {
+                if is_child_table && !pull_stream_error {
                     let pulled_parent_ids = get_child_parent_ids(
-            table,
-            &pulled_voucher_ids,
-            &pulled_custom_order_ids,
-            &pulled_service_order_ids,
-            &pulled_product_ids,
-        );
-                    if !pulled_parent_ids.is_empty() {
-                        let _ = prune_local_child_rows(table, pulled_parent_ids, &pulled_child_pks, &mut *local_conn).await;
+                        table,
+                        &pulled_voucher_ids,
+                        &pulled_custom_order_ids,
+                        &pulled_service_order_ids,
+                        &pulled_product_ids,
+                    );
+                    let pulled_parent_set: HashSet<String> =
+                        pulled_parent_ids.iter().cloned().collect();
+                    let extra_touched_parents: Vec<String> = touched_child_parent_ids
+                        .into_iter()
+                        .filter(|pid| !pulled_parent_set.contains(pid))
+                        .collect();
+
+                    let mut all_prune_parents: Vec<String> = pulled_parent_ids.to_vec();
+                    if !extra_touched_parents.is_empty() {
+                        match fetch_remote_child_pks_for_parents(
+                            table,
+                            &extra_touched_parents,
+                            conn,
+                        )
+                        .await
+                        {
+                            Ok(extra_pks) => {
+                                pulled_child_pks.extend(extra_pks);
+                                all_prune_parents.extend(extra_touched_parents);
+                            }
+                            Err(e) => {
+                                sync_errors += 1;
+                                eprintln!("[CloudSync] {}", e);
+                            }
+                        }
+                    }
+
+                    let safe_prune_parents = filter_parents_not_edited_since(
+                        table,
+                        &all_prune_parents,
+                        &sync_started_at,
+                        &mut *local_conn,
+                    )
+                    .await;
+                    if !safe_prune_parents.is_empty() {
+                        if let Err(e) = prune_local_child_rows(
+                            table,
+                            &safe_prune_parents,
+                            &pulled_child_pks,
+                            &mut *local_conn,
+                        )
+                        .await
+                        {
+                            sync_errors += 1;
+                            eprintln!("[CloudSync] {}", e);
+                        }
                     }
                 }
             }
@@ -2996,6 +3126,124 @@ mod tests {
             .unwrap();
         assert_eq!(item_count, 10, "voucher_items must survive voucher upsert");
         assert_eq!(je_count, 10, "journal_entries must survive voucher upsert");
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_prune_local_child_rows_respects_concurrent_edits_and_removes_stale() {
+        let db_path = std::env::temp_dir().join(format!(
+            "kolabiz_sync_prune_test_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let url = format!("sqlite:{}?mode=rwc", db_path.display());
+        let opts = SqliteConnectOptions::from_str(&url)
+            .expect("valid sqlite options")
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open temp pool");
+
+        sqlx::query(
+            "CREATE TABLE vouchers (id TEXT PRIMARY KEY, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+             CREATE TABLE stock_movements (id TEXT PRIMARY KEY, voucher_id TEXT NOT NULL, product_id TEXT NOT NULL, movement_type TEXT NOT NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO vouchers (id, updated_at) VALUES ('v1', '2026-12-01 10:00:00'), ('v2', '2026-12-01 10:05:00')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO stock_movements (id, voucher_id, product_id, movement_type) VALUES
+             ('sm-old', 'v1', 'p1', 'OUT'),
+             ('sm-cur', 'v1', 'p1', 'OUT'),
+             ('sm-v2',  'v2', 'p2', 'OUT')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let sync_started_at = "2026-12-01 10:04:00";
+        let safe_parents = filter_parents_not_edited_since(
+            "stock_movements",
+            &["v1".to_string(), "v2".to_string()],
+            sync_started_at,
+            &mut *conn,
+        )
+        .await;
+        assert_eq!(safe_parents, vec!["v1".to_string()]);
+
+        let kept: HashSet<String> = ["sm-cur".to_string()].into_iter().collect();
+        prune_local_child_rows("stock_movements", &safe_parents, &kept, &mut *conn)
+            .await
+            .unwrap();
+
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM stock_movements ORDER BY id")
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec!["sm-cur".to_string(), "sm-v2".to_string()]);
+
+        drop(conn);
+        pool.close().await;
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_take_existing_stock_movement_ids_reuses_ids_across_edits() {
+        let db_path = std::env::temp_dir().join(format!(
+            "kolabiz_sm_reuse_test_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let url = format!("sqlite:{}?mode=rwc", db_path.display());
+        let opts = SqliteConnectOptions::from_str(&url).expect("valid sqlite options");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open temp pool");
+
+        sqlx::query(
+            "CREATE TABLE stock_movements (id TEXT PRIMARY KEY, voucher_id TEXT NOT NULL, product_id TEXT NOT NULL, movement_type TEXT NOT NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO stock_movements (id, voucher_id, product_id, movement_type) VALUES
+             ('sm-1', 'v1', 'p1', 'OUT'),
+             ('sm-2', 'v1', 'p1', 'OUT')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        let mut map = crate::db::take_existing_stock_movement_ids(&mut tx, "v1")
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::db::pop_or_new_stock_movement_id(&mut map, "p1", "OUT"),
+            "sm-1"
+        );
+        assert_eq!(
+            crate::db::pop_or_new_stock_movement_id(&mut map, "p1", "OUT"),
+            "sm-2"
+        );
+        let fresh = crate::db::pop_or_new_stock_movement_id(&mut map, "p1", "OUT");
+        assert_ne!(fresh, "sm-1");
+        assert_ne!(fresh, "sm-2");
+        assert!(!fresh.is_empty());
+        tx.rollback().await.unwrap();
 
         pool.close().await;
         let _ = std::fs::remove_file(&db_path);
