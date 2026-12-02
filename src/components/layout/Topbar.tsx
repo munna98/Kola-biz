@@ -331,23 +331,21 @@ export default function Topbar() {
                     <span>{isBackingUp ? 'Backing Up...' : 'Backup Now'}</span>
                 </button>
 
-                {/* Cloud Sync Icon Button */}
-                <button
-                    onClick={handleManualSync}
-                    disabled={isSyncing}
-                    className={`p-2 rounded-md transition-colors ${
-                        isSyncing
-                            ? 'bg-primary/10 text-primary cursor-wait'
-                            : 'hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer'
-                    }`}
-                    title={
-                        syncMode === 'online'
-                            ? (isSyncing ? 'Syncing with cloud...' : 'Sync Now (Push & Pull)')
-                            : 'Company in Local mode (Configure cloud in DB Settings)'
-                    }
-                >
-                    <IconRefresh size={18} className={isSyncing ? 'animate-spin text-primary' : ''} />
-                </button>
+                {/* Cloud Sync Icon Button (only shown in Cloud/Online mode) */}
+                {syncMode === 'online' && (
+                    <button
+                        onClick={handleManualSync}
+                        disabled={isSyncing}
+                        className={`p-2 rounded-md transition-colors ${
+                            isSyncing
+                                ? 'bg-primary/10 text-primary cursor-wait'
+                                : 'hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer'
+                        }`}
+                        title={isSyncing ? 'Syncing with cloud...' : 'Sync Now (Push & Pull)'}
+                    >
+                        <IconRefresh size={18} className={isSyncing ? 'animate-spin text-primary' : ''} />
+                    </button>
+                )}
 
                 {/* Company display Badge with green dot inside */}
                 {companyName && (
