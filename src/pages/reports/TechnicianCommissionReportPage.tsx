@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/select';
 import { IconUserCheck } from '@tabler/icons-react';
 import { useMoney } from '@/hooks/useMoney';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface TechnicianCommissionRow {
     employee_id: string;
@@ -43,9 +44,9 @@ export default function TechnicianCommissionReportPage() {
         }
     };
 
-    const loadReport = async () => {
+    const fetchReport = async (silent = false) => {
         try {
-            setLoading(true);
+            if (!silent) setLoading(true);
             const data = await invoke<TechnicianCommissionRow[]>('get_technician_commission_report', {
                 technicianId: selectedTech === 'all' ? null : selectedTech,
                 fromDate: fromDate || null,
@@ -53,11 +54,13 @@ export default function TechnicianCommissionReportPage() {
             });
             setReportRows(data || []);
         } catch (e: any) {
-            toast.error(e?.toString() || 'Failed to load technician commission report');
+            if (!silent) toast.error(e?.toString() || 'Failed to load technician commission report');
         } finally {
-            setLoading(false);
+            if (!silent) setLoading(false);
         }
     };
+
+    const loadReport = () => fetchReport(false);
 
     useEffect(() => {
         loadEmployees();
@@ -66,6 +69,13 @@ export default function TechnicianCommissionReportPage() {
     useEffect(() => {
         loadReport();
     }, [selectedTech, fromDate, toDate]);
+
+    useSyncRefresh({
+        onAnyChange: () => {
+            loadEmployees();
+            fetchReport(true);
+        },
+    });
 
     // Summary totals
     const totals = reportRows.reduce(

@@ -14,6 +14,7 @@ import AccountGroupsDialog from '@/components/dialogs/AccountGroupsDialog';
 import ChartOfAccountDialog from '@/components/dialogs/ChartOfAccountDialog';
 import { useMoney } from '@/hooks/useMoney';
 import { cn } from '@/lib/utils';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 // ---- Sidebar Group Tree Node ----
 interface SidebarNodeProps {
@@ -103,9 +104,9 @@ export default function ChartOfAccountsPage() {
   const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
   const money = useMoney();
 
-  const load = async () => {
+  const fetchAccounts = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const [accountsData, groups] = await Promise.all([
         showDeleted ? api.chartOfAccounts.listDeleted() : api.chartOfAccounts.list(),
         api.accountGroups.getTree(),
@@ -115,16 +116,23 @@ export default function ChartOfAccountsPage() {
       const tree = buildAccountGroupTree(groups);
       setTreeRoots(tree);
     } catch (error) {
-      toast.error('Failed to load chart of accounts');
+      if (!silent) toast.error('Failed to load chart of accounts');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const load = () => fetchAccounts(false);
 
   useEffect(() => {
     load();
   }, [showDeleted]);
+
+  useSyncRefresh({
+    onAnyChange: () => fetchAccounts(true),
+    paused: open || groupsDialogOpen,
+  });
 
   // Count ledgers per group name
   const ledgerCountByGroup = useMemo(() => {

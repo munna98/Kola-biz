@@ -11,6 +11,7 @@ import SupplierDialog from '@/components/dialogs/SupplierDialog';
 import RoutesDialog from '@/components/dialogs/RoutesDialog';
 import ImportExcelDialog from '@/components/dialogs/ImportExcelDialog';
 import { usePermissions } from '@/lib/permissions';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 export default function SuppliersPage() {
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
@@ -39,6 +40,11 @@ export default function SuppliersPage() {
   };
 
   useEffect(() => { load(); }, [showDeleted]);
+
+  useSyncRefresh({
+    onAnyChange: () => load(),
+    paused: open || importOpen || routesOpen,
+  });
 
   const handleEdit = (s: Supplier) => {
     setSupplierToEdit(s);

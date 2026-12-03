@@ -31,6 +31,7 @@ import {
 import { toast } from 'sonner';
 import { formatDate } from '@/lib/utils';
 import { useMoney } from '@/hooks/useMoney';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 
 interface ProductProfitRow {
@@ -107,11 +108,13 @@ export default function ProductProfitPage() {
         }
     };
 
-    const loadReport = async () => {
+    const fetchReport = async (silent = false) => {
         try {
-            setLoading(true);
-            setExpandedProducts({});
-            setInvoiceBreakdown({});
+            if (!silent) {
+                setLoading(true);
+                setExpandedProducts({});
+                setInvoiceBreakdown({});
+            }
             const groupParam = selectedGroup === 'all' ? null : selectedGroup;
             const [result, settingVal] = await Promise.all([
                 invoke<ProductProfitRow[]>('get_product_profit_report', {
@@ -124,12 +127,21 @@ export default function ProductProfitPage() {
             setIsCostUpdateEnabled(settingVal === 'true' || settingVal === '"true"');
             setReportData(result);
         } catch (error) {
-            toast.error('Failed to load product profit report');
+            if (!silent) toast.error('Failed to load product profit report');
             console.error(error);
         } finally {
-            setLoading(false);
+            if (!silent) setLoading(false);
         }
     };
+
+    const loadReport = () => fetchReport(false);
+
+    useSyncRefresh({
+        onAnyChange: () => {
+            loadProductGroups();
+            fetchReport(true);
+        },
+    });
 
     const loadInvoices = async (productId: string) => {
         if (invoiceBreakdown[productId] || invoicesLoading[productId]) return;

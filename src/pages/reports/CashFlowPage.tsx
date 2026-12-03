@@ -21,6 +21,7 @@ import {
 import { toast } from 'sonner';
 import { formatDate } from '@/lib/utils';
 import { useMoney } from '@/hooks/useMoney';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 import * as XLSX from 'xlsx';
 
 export interface CashFlowItem {
@@ -128,29 +129,37 @@ export default function CashFlowPage() {
   const totalBankOpening = bankAccounts.reduce((sum, a) => sum + a.opening_balance, 0);
   const totalBankClosing = bankAccounts.reduce((sum, a) => sum + a.closing_balance, 0);
 
-  const loadReport = async () => {
+  const fetchReport = async (silent = false) => {
     try {
-      setLoading(true);
-      // Clear expanded cache on reload
-      setExpandedRows({});
-      setInlineDetails({});
-      setInlineSearch({});
+      if (!silent) {
+        setLoading(true);
+        // Clear expanded cache on explicit reload
+        setExpandedRows({});
+        setInlineDetails({});
+        setInlineSearch({});
+      }
       const result = await invoke<CashFlowData>('get_cash_flow', {
         fromDate,
         toDate,
       });
       setData(result);
     } catch (error) {
-      toast.error('Failed to load cash flow statement');
+      if (!silent) toast.error('Failed to load cash flow statement');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadReport = () => fetchReport(false);
 
   useEffect(() => {
     loadReport();
   }, []);
+
+  useSyncRefresh({
+    onAnyChange: () => fetchReport(true),
+  });
 
   const handlePrint = () => {
     window.print();

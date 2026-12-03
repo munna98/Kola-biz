@@ -11,6 +11,7 @@ import { formatDate } from '@/lib/utils';
 import { useMoney } from '@/hooks/useMoney';
 import { useSelector } from 'react-redux';
 import { RootState } from '@/store';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface TrialBalanceRow {
   account_code: string;
@@ -27,25 +28,31 @@ export default function TrialBalancePage() {
   const [toDate, setToDate] = useState(new Date().toISOString().split('T')[0]);
   const money = useMoney();
 
-  const loadTrialBalance = async () => {
+  const fetchTrialBalance = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const result = await invoke<TrialBalanceRow[]>('get_trial_balance', {
         fromDate: fromDate || null,
         toDate,
       });
       setData(result);
     } catch (error) {
-      toast.error('Failed to load trial balance');
+      if (!silent) toast.error('Failed to load trial balance');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadTrialBalance = () => fetchTrialBalance(false);
 
   useEffect(() => {
     loadTrialBalance();
   }, []);
+
+  useSyncRefresh({
+    onAnyChange: () => fetchTrialBalance(true),
+  });
 
   const totalDebit = data.reduce((sum, row) => sum + row.debit, 0);
   const totalCredit = data.reduce((sum, row) => sum + row.credit, 0);

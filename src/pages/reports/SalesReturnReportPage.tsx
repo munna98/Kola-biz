@@ -8,6 +8,7 @@ import { IconDownload, IconPrinter, IconRefresh, IconArrowUpRight } from '@table
 import { toast } from 'sonner';
 import { formatDate } from '@/lib/utils';
 import { useAppNavigation } from '@/hooks/useAppNavigation';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface SalesReturnReportRow {
   id: string;
@@ -38,25 +39,31 @@ export default function SalesReturnReportPage() {
     navigateTo(type === 'sales_invoice' ? 'sales' : 'sales_return', { voucherId: id });
   };
 
-  const loadReport = async () => {
+  const fetchReport = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const result = await invoke<SalesReturnReportRow[]>('get_sales_return_report', {
         fromDate,
         toDate,
       });
       setRows(result);
     } catch (error) {
-      toast.error('Failed to load sales & returns report');
+      if (!silent) toast.error('Failed to load sales & returns report');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadReport = () => fetchReport(false);
 
   useEffect(() => {
     loadReport();
   }, [fromDate, toDate]);
+
+  useSyncRefresh({
+    onAnyChange: () => fetchReport(true),
+  });
 
   const totals = useMemo(() => {
     const salesTotal = rows

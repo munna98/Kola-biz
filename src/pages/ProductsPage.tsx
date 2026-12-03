@@ -31,6 +31,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { type ProductTableColumns, DEFAULT_TABLE_COLUMNS } from '@/pages/settings/ProductSettingsPage';
 import { useMoney } from '@/hooks/useMoney';
 import { usePermissions } from '@/lib/permissions';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 type ProductFilter = 'all' | 'master' | 'child';
 
@@ -110,9 +111,9 @@ export default function ProductsPage() {
   const money = useMoney();
   const { can } = usePermissions();
 
-  const load = async () => {
+  const load = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const [p, u, g, b, c, gstSettings, slabs, masterSetting, colSetting, r2En, r2Wu, waShare] = await Promise.all([
         showDeleted ? api.products.listDeleted() : api.products.list(),
         api.units.list(),
@@ -142,16 +143,32 @@ export default function ProductsPage() {
       setR2WebsiteUrl(r2Wu?.trim().replace(/\/$/, '') || '');
       setWhatsappShareEnabled(waShare === 'true');
     } catch (error) {
-      toast.error('Failed to load data');
+      if (!silent) toast.error('Failed to load data');
       console.error('Load error:', error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     load();
   }, [showDeleted]);
+
+  useSyncRefresh({
+    onAnyChange: () => load(true),
+    paused:
+      open ||
+      unitsOpen ||
+      groupsOpen ||
+      brandsOpen ||
+      colorsOpen ||
+      priceCategoriesOpen ||
+      priceCatQuickEditOpen ||
+      importOpen ||
+      barcodeDialogOpen ||
+      imagesDialogOpen ||
+      sharingProduct !== null,
+  });
 
   const handleEdit = (p: Product) => {
     setEditingProduct(p);

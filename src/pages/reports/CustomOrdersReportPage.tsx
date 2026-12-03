@@ -32,6 +32,7 @@ import { toast } from 'sonner';
 import { formatDate } from '@/lib/utils';
 import { useMoney } from '@/hooks/useMoney';
 import { useAppNavigation } from '@/hooks/useAppNavigation';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface CustomOrderMarginRow {
   id: string;
@@ -131,9 +132,9 @@ export default function CustomOrdersReportPage() {
     }
   };
 
-  const loadReport = async () => {
+  const fetchReport = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const res = await invoke<CustomOrderMarginRow[]>('get_custom_orders_margin_report', {
         fromDate: fromDate || null,
         toDate: toDate || null,
@@ -142,12 +143,22 @@ export default function CustomOrdersReportPage() {
       });
       setRows(res);
     } catch (err) {
-      toast.error('Failed to load CO Report');
+      if (!silent) toast.error('Failed to load CO Report');
       console.error(err);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadReport = () => fetchReport(false);
+
+  useSyncRefresh({
+    onAnyChange: () => {
+      loadCustomers();
+      fetchReport(true);
+    },
+    paused: detailModalOpen,
+  });
 
   const handleClearFilters = () => {
     setStatus('all');

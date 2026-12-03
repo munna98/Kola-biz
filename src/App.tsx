@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { Provider, useSelector, useDispatch } from 'react-redux';
 import { store, RootState } from './store';
 import { setAuthLoading, setNeedsCompanySetup, loginSuccess, setIsFirstRun, setCompanyProfile, goBack, setPermissions } from './store';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { api, mergePermissions, can, triggerManualSync } from './lib/tauri';
 import ProductsPage from './pages/ProductsPage';
 import ServicesPage from './pages/ServicesPage';
@@ -105,22 +104,20 @@ function AppContent() {
     const { activeSection, activeSectionParams } = useSelector((state: RootState) => state.app);
     const { isAuthenticated, isLoading, needsCompanySetup, token, isFirstRun, user, permissions } = useSelector((state: RootState) => state.auth);
 
-    const [syncKey, setSyncKey] = useState(0);
+    const lastNavSyncRef = useRef<number>(0);
 
-    // Whenever background cloud sync pulls new rows, bump syncKey so reports, dashboard, and list views auto-refresh
+    // When switching to a report, dashboard, or master list, trigger a throttled background sync
+    // (at most once every 15s) so fresh cloud data arrives without unmounting the active page.
     useEffect(() => {
-        const unlisten = listen('sync:data-changed', () => {
-            setSyncKey(prev => prev + 1);
-        });
-        return () => { unlisten.then((fn: () => void) => fn()); };
-    }, []);
-
-    // When switching to any report, dashboard, or party list, trigger a quick sync to ensure latest data
-    useEffect(() => {
+        if (!isAuthenticated || needsCompanySetup) return;
         if (REPORT_SECTIONS.has(activeSection) || activeSection === 'dashboard' || activeSection === 'products' || activeSection === 'customers' || activeSection === 'suppliers') {
-            triggerManualSync(null, false).catch(() => {});
+            const now = Date.now();
+            if (now - lastNavSyncRef.current >= 15000) {
+                lastNavSyncRef.current = now;
+                triggerManualSync(null, false).catch(() => {});
+            }
         }
-    }, [activeSection]);
+    }, [activeSection, isAuthenticated, needsCompanySetup]);
 
     const loadPermissions = async (userId: string) => {
         try {
@@ -191,12 +188,6 @@ function AppContent() {
         }
     }, [token]);
 
-    useEffect(() => {
-        if (activeSection === 'products') {
-            setSyncKey(prev => prev + 1);
-        }
-    }, [activeSection]);
-
     if (isLoading) {
         return (
             <div className="flex h-screen items-center justify-center bg-background">
@@ -244,11 +235,11 @@ function AppContent() {
         }
 
         switch (activeSection) {
-            case 'dashboard': return <DashboardPage key={syncKey} />;
-            case 'products': return <ProductsPage key={syncKey} />;
+            case 'dashboard': return <DashboardPage />;
+            case 'products': return <ProductsPage />;
             case 'services': return <ServicesPage />;
-            case 'customers': return <CustomersPage key={syncKey} />;
-            case 'suppliers': return <SuppliersPage key={syncKey} />;
+            case 'customers': return <CustomersPage />;
+            case 'suppliers': return <SuppliersPage />;
             case 'employees': return <EmployeesPage />;
             case 'coa': return <ChartOfAccountsPage />;
             case 'purchase': return <PurchaseInvoicePage />;
@@ -266,23 +257,23 @@ function AppContent() {
             case 'opening_stock': return <OpeningStockPage />;
             case 'stock_journal': return <StockJournalPage />;
             case 'stock_adjustment': return <StockAdjustmentPage />;
-            case 'trial': return <TrialBalancePage key={syncKey} />;
-            case 'ledger': return <LedgerReportPage key={syncKey} />;
-            case 'ledger_group': return <LedgerGroupBalancePage key={syncKey} />;
-            case 'balance_sheet': return <BalanceSheetPage key={syncKey} />;
-            case 'profit_loss': return <ProfitLossPage key={syncKey} />;
-            case 'cash_flow': return <CashFlowPage key={syncKey} />;
-            case 'day_book': return <DayBookPage key={syncKey} />;
-            case 'outstanding': return <PartyOutstandingPage key={syncKey} />;
-            case 'stock_report': return <StockReportPage key={syncKey} />;
-            case 'product_profit': return <ProductProfitPage key={syncKey} />;
-            case 'transactions': return <TransactionReportPage key={syncKey} />;
-            case 'sales_return_report': return <SalesReturnReportPage key={syncKey} />;
-            case 'expense_report': return <ExpenseReportPage key={syncKey} />;
-            case 'custom_orders_report': return <CustomOrdersReportPage key={syncKey} />;
-            case 'technician_report': return <TechnicianCommissionReportPage key={syncKey} />;
-            case 'gstr1': return <Gstr1ReportPage key={syncKey} />;
-            case 'gstr3b': return <Gstr3bReportPage key={syncKey} />;
+            case 'trial': return <TrialBalancePage />;
+            case 'ledger': return <LedgerReportPage />;
+            case 'ledger_group': return <LedgerGroupBalancePage />;
+            case 'balance_sheet': return <BalanceSheetPage />;
+            case 'profit_loss': return <ProfitLossPage />;
+            case 'cash_flow': return <CashFlowPage />;
+            case 'day_book': return <DayBookPage />;
+            case 'outstanding': return <PartyOutstandingPage />;
+            case 'stock_report': return <StockReportPage />;
+            case 'product_profit': return <ProductProfitPage />;
+            case 'transactions': return <TransactionReportPage />;
+            case 'sales_return_report': return <SalesReturnReportPage />;
+            case 'expense_report': return <ExpenseReportPage />;
+            case 'custom_orders_report': return <CustomOrdersReportPage />;
+            case 'technician_report': return <TechnicianCommissionReportPage />;
+            case 'gstr1': return <Gstr1ReportPage />;
+            case 'gstr3b': return <Gstr3bReportPage />;
             case 'users': return <UsersPage />;
             case 'roles': return <RolesPage />;
             default: return <div className="p-6 text-muted-foreground">Coming soon...</div>;

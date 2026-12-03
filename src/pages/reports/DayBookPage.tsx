@@ -13,6 +13,7 @@ import { useMoney } from '@/hooks/useMoney';
 import { useSelector } from 'react-redux';
 import { RootState } from '@/store';
 import { useAppNavigation } from '@/hooks/useAppNavigation';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface DayBookEntry {
   voucher_id: string;
@@ -36,9 +37,9 @@ export default function DayBookPage() {
   const [detailed, setDetailed] = useState(false);
   const money = useMoney();
 
-  const loadDayBook = async () => {
+  const fetchDayBook = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const result = await invoke<DayBookEntry[]>('get_day_book', {
         fromDate,
         toDate,
@@ -46,16 +47,22 @@ export default function DayBookPage() {
       });
       setEntries(result);
     } catch (error) {
-      toast.error('Failed to load day book');
+      if (!silent) toast.error('Failed to load day book');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadDayBook = () => fetchDayBook(false);
 
   useEffect(() => {
     loadDayBook();
   }, [fromDate, toDate, detailed]);
+
+  useSyncRefresh({
+    onAnyChange: () => fetchDayBook(true),
+  });
 
   const totalDebit = entries.reduce((sum, row) => sum + row.debit, 0);
   const totalCredit = entries.reduce((sum, row) => sum + row.credit, 0);

@@ -21,6 +21,7 @@ import { toast } from 'sonner';
 import { formatDate } from '@/lib/utils';
 import { useMoney } from '@/hooks/useMoney';
 import { useAppNavigation } from '@/hooks/useAppNavigation';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface Transaction {
   id: string;
@@ -188,9 +189,9 @@ export default function TransactionReportPage() {
     }
   };
 
-  const loadTransactions = async () => {
+  const fetchTransactions = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const result = await invoke<Transaction[]>('get_transaction_report', {
         fromDate,
         toDate,
@@ -199,16 +200,18 @@ export default function TransactionReportPage() {
       });
       setTransactions(result);
     } catch (error) {
-      toast.error('Failed to load transactions');
+      if (!silent) toast.error('Failed to load transactions');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
-  const loadProductRows = async () => {
+  const loadTransactions = () => fetchTransactions(false);
+
+  const fetchProductRows = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const result = await invoke<ProductTransactionRow[]>('get_product_transaction_report', {
         fromDate,
         toDate,
@@ -218,12 +221,26 @@ export default function TransactionReportPage() {
       });
       setProductRows(result);
     } catch (error) {
-      toast.error('Failed to load product transactions');
+      if (!silent) toast.error('Failed to load product transactions');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadProductRows = () => fetchProductRows(false);
+
+  useSyncRefresh({
+    onAnyChange: () => {
+      loadParties();
+      loadProducts();
+      if (showItems) {
+        fetchProductRows(true);
+      } else {
+        fetchTransactions(true);
+      }
+    },
+  });
 
   const handleApply = () => {
     if (showItems) {

@@ -11,6 +11,7 @@ import StockAlerts from '@/components/dashboard/StockAlerts';
 import RecentActivity from '@/components/dashboard/RecentActivity';
 import ProductGroupsChart from '@/components/dashboard/ProductGroupsChart';
 import { useMoney } from '@/hooks/useMoney';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface DashboardMetrics {
     total_revenue: number;
@@ -102,9 +103,9 @@ export default function DashboardPage() {
         return { fromDate: fromDate.toISOString().split('T')[0], toDate };
     };
 
-    const loadDashboardData = async () => {
+    const loadDashboardData = async (silent = false) => {
         try {
-            setLoading(true);
+            if (!silent) setLoading(true);
             const { fromDate, toDate } = getDateRange(period);
 
             // Load all data in parallel
@@ -127,15 +128,19 @@ export default function DashboardPage() {
             setProductGroups(groupsData);
         } catch (error) {
             console.error('Failed to load dashboard data:', error);
-            toast.error('Failed to load dashboard data');
+            if (!silent) toast.error('Failed to load dashboard data');
         } finally {
-            setLoading(false);
+            if (!silent) setLoading(false);
         }
     };
 
     useEffect(() => {
         loadDashboardData();
     }, [period]);
+
+    useSyncRefresh({
+        onAnyChange: () => loadDashboardData(true),
+    });
 
     return (
         <div className="h-full overflow-auto p-6 space-y-6">

@@ -17,6 +17,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import { RootState, setLedgerReportSelectedAccount } from '@/store';
 import { useAppNavigation } from '@/hooks/useAppNavigation';
 import { cn } from '@/lib/utils';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface BSAccount {
   id: string;
@@ -280,29 +281,35 @@ export default function BalanceSheetPage() {
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const money = useMoney();
 
-  const loadReport = async () => {
+  const fetchReport = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const result = await invoke<BalanceSheetData>('get_balance_sheet', {
         asOnDate,
       });
       setData(result);
 
-      // Default expand all group names
-      if (result.groups) {
+      // Default expand all group names on explicit load only, preserving user collapse state on silent refresh
+      if (!silent && result.groups) {
         setExpandedGroups(new Set(result.groups.map(g => g.name)));
       }
     } catch (error) {
-      toast.error('Failed to load balance sheet');
+      if (!silent) toast.error('Failed to load balance sheet');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadReport = () => fetchReport(false);
 
   useEffect(() => {
     loadReport();
   }, []);
+
+  useSyncRefresh({
+    onAnyChange: () => fetchReport(true),
+  });
 
   // Build trees for Assets, Liabilities, and Equity
   const assetTree = useMemo(() => {

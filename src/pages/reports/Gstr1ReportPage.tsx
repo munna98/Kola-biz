@@ -8,6 +8,7 @@ import { IconDownload, IconRefresh } from '@tabler/icons-react';
 import { toast } from 'sonner';
 import { api, GstSummaryRow, GstSettings } from '@/lib/tauri';
 import { useMoney } from '@/hooks/useMoney';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 const today = new Date().toISOString().split('T')[0];
 const firstOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1)
@@ -36,18 +37,26 @@ export default function Gstr1ReportPage() {
 
   const showMarginCol = gstSettings?.margin_scheme_enabled ?? false;
 
-  const fetchData = async () => {
+  const loadGstr1 = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const data = await api.gst.getGstr1(fromDate, toDate);
       setRows(data);
       setFetched(true);
     } catch (e: any) {
-      toast.error('Failed to load GSTR-1: ' + e);
+      if (!silent) toast.error('Failed to load GSTR-1: ' + e);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const fetchData = () => loadGstr1(false);
+
+  useSyncRefresh({
+    onAnyChange: () => {
+      if (fetched) loadGstr1(true);
+    },
+  });
 
   const totals = {
     qty: rows.reduce((s, r) => s + r.qty, 0),

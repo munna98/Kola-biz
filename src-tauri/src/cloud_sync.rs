@@ -389,6 +389,95 @@ fn libsql_val_as_pk(val: &libsql::Value) -> Option<String> {
     }
 }
 
+fn libsql_val_matches_sqlx(
+    rem: &libsql::Value,
+    loc: &sqlx::sqlite::SqliteRow,
+    idx: usize,
+) -> bool {
+    let Ok(raw) = loc.try_get_raw(idx) else {
+        return false;
+    };
+    let is_null = raw.is_null();
+    match rem {
+        libsql::Value::Null => is_null,
+        libsql::Value::Integer(n) => {
+            if is_null {
+                return false;
+            }
+            if let Ok(v) = loc.try_get::<i64, _>(idx) {
+                v == *n
+            } else if let Ok(v) = loc.try_get::<f64, _>(idx) {
+                (v - *n as f64).abs() < 1e-9
+            } else if let Ok(v) = loc.try_get::<String, _>(idx) {
+                v == n.to_string()
+            } else {
+                false
+            }
+        }
+        libsql::Value::Real(f) => {
+            if is_null {
+                return false;
+            }
+            if let Ok(v) = loc.try_get::<f64, _>(idx) {
+                (v - *f).abs() < 1e-9
+            } else if let Ok(v) = loc.try_get::<i64, _>(idx) {
+                (*f - v as f64).abs() < 1e-9
+            } else {
+                false
+            }
+        }
+        libsql::Value::Text(s) => {
+            if is_null {
+                return false;
+            }
+            if let Ok(v) = loc.try_get::<String, _>(idx) {
+                v == *s
+            } else if let Ok(v) = loc.try_get::<i64, _>(idx) {
+                v.to_string() == *s
+            } else {
+                false
+            }
+        }
+        libsql::Value::Blob(b) => {
+            if is_null {
+                return false;
+            }
+            loc.try_get::<Vec<u8>, _>(idx)
+                .map(|v| v == *b)
+                .unwrap_or(false)
+        }
+    }
+}
+
+async fn local_row_matches_remote(
+    table: &str,
+    col_names: &[String],
+    pk_col: &str,
+    pk_str: &str,
+    row_vals: &[libsql::Value],
+    local_conn: &mut sqlx::SqliteConnection,
+) -> bool {
+    let sql = format!(
+        "SELECT {} FROM {} WHERE CAST({} AS TEXT) = ? LIMIT 1",
+        col_names.join(", "),
+        table,
+        pk_col
+    );
+    let Ok(Some(loc_row)) = sqlx::query(&sql)
+        .bind(pk_str)
+        .fetch_optional(&mut *local_conn)
+        .await
+    else {
+        return false;
+    };
+    for (i, val) in row_vals.iter().enumerate() {
+        if !libsql_val_matches_sqlx(val, &loc_row, i) {
+            return false;
+        }
+    }
+    true
+}
+
 fn quote_sql_list(items: &[String]) -> String {
     items
         .iter()
@@ -641,9 +730,9 @@ async fn prune_local_child_rows(
     pulled_parent_ids: &[String],
     pulled_child_pks: &HashSet<String>,
     local_conn: &mut sqlx::SqliteConnection,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     if pulled_parent_ids.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     let kept_pks_list = if pulled_child_pks.is_empty() {
@@ -654,6 +743,7 @@ async fn prune_local_child_rows(
         ))
     };
 
+    let mut deleted: usize = 0;
     for chunk in pulled_parent_ids.chunks(40) {
         let chunk_list = quote_sql_list(chunk);
         let where_clause = child_parent_where_clause(table, &chunk_list);
@@ -664,12 +754,13 @@ async fn prune_local_child_rows(
                 table, where_clause, kept
             ),
         };
-        sqlx::query(&del_sql)
+        let res = sqlx::query(&del_sql)
             .execute(&mut *local_conn)
             .await
             .map_err(|e| format!("Failed pruning local child rows on {}: {}", table, e))?;
+        deleted += res.rows_affected() as usize;
     }
-    Ok(())
+    Ok(deleted)
 }
 
 fn get_child_parent_ids<'a>(
@@ -1920,6 +2011,7 @@ async fn sync_company_with_conn(
     let mut pushed_count = 0usize;
     let mut pulled_count = 0usize;
     let mut sync_errors = 0usize;
+    let mut pushed_log_count: i64 = 0;
     let mut pushed_voucher_ids: Vec<String> = Vec::new();
     let mut pulled_voucher_ids: Vec<String> = Vec::new();
     let mut pushed_custom_order_ids: Vec<String> = Vec::new();
@@ -2575,7 +2667,7 @@ async fn sync_company_with_conn(
                             Ok(_) => {
                                 pushed_count += 1;
                                 if let Some(pk) = pk_str {
-                                    let _ = conn
+                                    if conn
                                         .execute(
                                             "INSERT INTO _cloud_sync_log (table_name, row_pk) VALUES (?, ?)",
                                             vec![
@@ -2583,7 +2675,11 @@ async fn sync_company_with_conn(
                                                 libsql::Value::Text(pk),
                                             ],
                                         )
-                                        .await;
+                                        .await
+                                        .is_ok()
+                                    {
+                                        pushed_log_count += 1;
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -2825,6 +2921,24 @@ async fn sync_company_with_conn(
                         });
                     }
 
+                    // Skip no-op overwrites & false sync:data-changed events for self-pushed or identical rows
+                    if !pull_only && safe_last_sync.is_some() && has_pk_col {
+                        if let Some(pk_str) = pk_col_idx.and_then(|idx| libsql_val_as_pk(&row_vals[idx])) {
+                            if local_row_matches_remote(
+                                table,
+                                &col_names,
+                                pk_col,
+                                &pk_str,
+                                &row_vals,
+                                &mut *local_conn,
+                            )
+                            .await
+                            {
+                                continue;
+                            }
+                        }
+                    }
+
                     let mut exec_sql = &upsert_sql;
                     let mut attempted_fallback = false;
                     loop {
@@ -2903,7 +3017,7 @@ async fn sync_company_with_conn(
                     )
                     .await;
                     if !safe_prune_parents.is_empty() {
-                        if let Err(e) = prune_local_child_rows(
+                        match prune_local_child_rows(
                             table,
                             &safe_prune_parents,
                             &pulled_child_pks,
@@ -2911,8 +3025,13 @@ async fn sync_company_with_conn(
                         )
                         .await
                         {
-                            sync_errors += 1;
-                            eprintln!("[CloudSync] {}", e);
+                            Ok(deleted) => {
+                                pulled_count += deleted;
+                            }
+                            Err(e) => {
+                                sync_errors += 1;
+                                eprintln!("[CloudSync] {}", e);
+                            }
                         }
                     }
                 }
@@ -2924,12 +3043,29 @@ async fn sync_company_with_conn(
         }
     }
 
+    // Advance remote_seq past our own pushed log rows ONLY if no concurrent remote PC
+    // inserted log entries in between, avoiding re-pulling our own changes on the next pass.
+    let mut final_remote_seq = remote_max_seq;
+    if !pull_only && sync_errors == 0 && pushed_log_count > 0 {
+        if let Ok(mut rows) = conn
+            .query("SELECT COALESCE(MAX(seq), 0) FROM _cloud_sync_log", ())
+            .await
+        {
+            if let Ok(Some(r)) = rows.next().await {
+                let post_push_seq = val_to_i64(r.get_value(0));
+                if post_push_seq == remote_max_seq + pushed_log_count {
+                    final_remote_seq = post_push_seq;
+                }
+            }
+        }
+    }
+
     // Periodically prune old changelog rows to keep _cloud_sync_log small
-    if remote_max_seq > 50_000 {
+    if final_remote_seq > 50_000 {
         let _ = conn
             .execute(
                 "DELETE FROM _cloud_sync_log WHERE seq < ?",
-                vec![libsql::Value::Integer(remote_max_seq - 20_000)],
+                vec![libsql::Value::Integer(final_remote_seq - 20_000)],
             )
             .await;
     }
@@ -2952,7 +3088,7 @@ async fn sync_company_with_conn(
             )
         },
         timestamp: now_str,
-        remote_seq: remote_max_seq,
+        remote_seq: final_remote_seq,
     })
 }
 
@@ -3245,6 +3381,79 @@ mod tests {
         assert!(!fresh.is_empty());
         tx.rollback().await.unwrap();
 
+        pool.close().await;
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_local_row_matches_remote_skips_identical_echoes() {
+        let db_path = std::env::temp_dir().join(format!(
+            "kolabiz_echo_match_test_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let url = format!("sqlite:{}?mode=rwc", db_path.display());
+        let opts = SqliteConnectOptions::from_str(&url).expect("valid sqlite options");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open temp pool");
+
+        sqlx::query(
+            "CREATE TABLE chart_of_accounts (id TEXT PRIMARY KEY, account_code TEXT, account_name TEXT, opening_balance REAL, is_active INTEGER, notes TEXT);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO chart_of_accounts (id, account_code, account_name, opening_balance, is_active, notes)
+             VALUES ('acc-1', '1001', 'Cash', 250.5, 1, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let cols = vec![
+            "id".to_string(),
+            "account_code".to_string(),
+            "account_name".to_string(),
+            "opening_balance".to_string(),
+            "is_active".to_string(),
+            "notes".to_string(),
+        ];
+        let same_vals = vec![
+            libsql::Value::Text("acc-1".to_string()),
+            libsql::Value::Text("1001".to_string()),
+            libsql::Value::Text("Cash".to_string()),
+            libsql::Value::Real(250.5),
+            libsql::Value::Integer(1),
+            libsql::Value::Null,
+        ];
+        let diff_vals = vec![
+            libsql::Value::Text("acc-1".to_string()),
+            libsql::Value::Text("1001".to_string()),
+            libsql::Value::Text("Petty Cash".to_string()),
+            libsql::Value::Real(250.5),
+            libsql::Value::Integer(1),
+            libsql::Value::Null,
+        ];
+
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(
+            local_row_matches_remote("chart_of_accounts", &cols, "id", "acc-1", &same_vals, &mut *conn).await,
+            "Identical row should match and skip echo pull"
+        );
+        assert!(
+            !local_row_matches_remote("chart_of_accounts", &cols, "id", "acc-1", &diff_vals, &mut *conn).await,
+            "Changed field must not match"
+        );
+        assert!(
+            !local_row_matches_remote("chart_of_accounts", &cols, "id", "acc-missing", &same_vals, &mut *conn).await,
+            "Missing local row must not match"
+        );
+
+        drop(conn);
         pool.close().await;
         let _ = std::fs::remove_file(&db_path);
     }

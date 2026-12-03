@@ -27,6 +27,7 @@ import {
 import { toast } from 'sonner';
 import { formatDate } from '@/lib/utils';
 import { useMoney } from '@/hooks/useMoney';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface StockSummary {
     product_id: string;
@@ -96,9 +97,9 @@ export default function StockReportPage() {
         }
     };
 
-    const loadReport = async () => {
+    const fetchReport = async (silent = false) => {
         try {
-            setLoading(true);
+            if (!silent) setLoading(true);
             const groupId = selectedGroup === 'all' ? null : selectedGroup;
             const data = await invoke<StockSummary[]>('get_stock_report', {
                 groupId,
@@ -106,12 +107,21 @@ export default function StockReportPage() {
             });
             setStockData(data);
         } catch (error) {
-            toast.error('Failed to load stock report');
+            if (!silent) toast.error('Failed to load stock report');
             console.error(error);
         } finally {
-            setLoading(false);
+            if (!silent) setLoading(false);
         }
     };
+
+    const loadReport = () => fetchReport(false);
+
+    useSyncRefresh({
+        onAnyChange: () => {
+            loadProductGroups();
+            fetchReport(true);
+        },
+    });
 
     const loadMovements = async (productId: string) => {
         try {

@@ -33,6 +33,7 @@ import { formatDate } from '@/lib/utils';
 import { api } from '@/lib/tauri';
 import type { Product } from '@/lib/tauri';
 import { useMoney } from '@/hooks/useMoney';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 import { useSelector } from 'react-redux';
 import type { RootState } from '@/store';
 
@@ -145,11 +146,13 @@ export default function ExpenseReportPage() {
 
   // ── Load grouped summary ────────────────────────────────────────────────
 
-  const loadReport = useCallback(async () => {
-    setRows([]);
-    setEntryDetails([]);
-    setExpandedKeys({});
-    setExpandedDetails({});
+  const fetchReport = useCallback(async (silent = false) => {
+    if (!silent) {
+      setRows([]);
+      setEntryDetails([]);
+      setExpandedKeys({});
+      setExpandedDetails({});
+    }
     try {
       const result = await invoke<ExpenseReportRow[]>('get_expense_report', {
         fromDate,
@@ -160,19 +163,23 @@ export default function ExpenseReportPage() {
       });
       setRows(result);
     } catch (err) {
-      toast.error('Failed to load expense report');
+      if (!silent) toast.error('Failed to load expense report');
       console.error(err);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [fromDate, toDate, groupBy, selectedProductId, selectedAccountId]);
 
+  const loadReport = useCallback(() => fetchReport(false), [fetchReport]);
+
   // ── Load flat entry list for a specific product ─────────────────────────
 
-  const loadProductEntries = useCallback(async (productId: string) => {
+  const loadProductEntries = useCallback(async (productId: string, silent = false) => {
     if (!productId) return;
-    setDetailLoading(true);
-    setEntryDetails([]);
+    if (!silent) {
+      setDetailLoading(true);
+      setEntryDetails([]);
+    }
     try {
       const result = await invoke<ExpenseDetail[]>('get_expense_report_details', {
         fromDate,
@@ -184,12 +191,22 @@ export default function ExpenseReportPage() {
       });
       setEntryDetails(result);
     } catch (err) {
-      toast.error('Failed to load expense entries');
+      if (!silent) toast.error('Failed to load expense entries');
       console.error(err);
     } finally {
-      setDetailLoading(false);
+      if (!silent) setDetailLoading(false);
     }
   }, [fromDate, toDate, selectedAccountId]);
+
+  useSyncRefresh({
+    onAnyChange: () => {
+      if (selectedProductId && productCostEnabled) {
+        if (entryDetails.length > 0) loadProductEntries(selectedProductId, true);
+      } else if (rows.length > 0) {
+        fetchReport(true);
+      }
+    },
+  });
 
   // Re-load product entries when product selection changes
   useEffect(() => {

@@ -12,7 +12,7 @@
  *     onVouchersChange: () => reloadVouchers(),
  *   });
  */
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { listen } from '@tauri-apps/api/event';
 
 interface SyncRefreshOptions {
@@ -22,26 +22,51 @@ interface SyncRefreshOptions {
   onVouchersChange?: () => void;
   /** Called for any pulled data — a catch-all refresh. */
   onAnyChange?: () => void;
+  /** When true (e.g. a create/edit modal is open), defer refresh until unpaused. */
+  paused?: boolean;
 }
 
 export function useSyncRefresh({
   onProductsChange,
   onVouchersChange,
   onAnyChange,
+  paused = false,
 }: SyncRefreshOptions) {
+  const callbacksRef = useRef({ onProductsChange, onVouchersChange, onAnyChange });
+  callbacksRef.current = { onProductsChange, onVouchersChange, onAnyChange };
+
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+
+  const pendingRef = useRef(false);
+
+  const runCallbacks = () => {
+    callbacksRef.current.onAnyChange?.();
+    callbacksRef.current.onProductsChange?.();
+    callbacksRef.current.onVouchersChange?.();
+  };
+
   useEffect(() => {
-    // Listen returns a promise that resolves to an unlisten function.
     const unlisten = listen<{ company_id: string; pulled: number; pushed: number }>(
       'sync:data-changed',
-      (_event) => {
-        onAnyChange?.();
-        onProductsChange?.();
-        onVouchersChange?.();
+      () => {
+        if (pausedRef.current) {
+          pendingRef.current = true;
+          return;
+        }
+        runCallbacks();
       }
     );
 
     return () => {
       unlisten.then((fn) => fn());
     };
-  }, [onProductsChange, onVouchersChange, onAnyChange]);
+  }, []);
+
+  useEffect(() => {
+    if (!paused && pendingRef.current) {
+      pendingRef.current = false;
+      runCallbacks();
+    }
+  }, [paused]);
 }

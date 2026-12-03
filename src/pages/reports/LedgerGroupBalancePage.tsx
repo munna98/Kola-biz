@@ -18,6 +18,7 @@ import { useMoney } from '@/hooks/useMoney';
 import { useSelector, useDispatch } from 'react-redux';
 import { RootState, setLedgerReportSelectedAccount } from '@/store';
 import { useAppNavigation } from '@/hooks/useAppNavigation';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -76,11 +77,13 @@ export default function LedgerGroupBalancePage() {
 
   // ── Data loading ────────────────────────────────────────────────────────────
 
-  const loadReport = async () => {
+  const fetchReport = async (silent = false) => {
     try {
-      setLoading(true);
-      setExpandedGroup(null);
-      setDrillData([]);
+      if (!silent) {
+        setLoading(true);
+        setExpandedGroup(null);
+        setDrillData([]);
+      }
       const result = await invoke<GroupBalanceRow[]>('get_ledger_group_balance', {
         fromDate: fromDate || null,
         toDate,
@@ -89,12 +92,14 @@ export default function LedgerGroupBalancePage() {
       setData(result);
       setHasGenerated(true);
     } catch (err) {
-      toast.error('Failed to load group balance report');
+      if (!silent) toast.error('Failed to load group balance report');
       console.error(err);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadReport = () => fetchReport(false);
 
   const loadDrillDown = async (groupName: string) => {
     if (expandedGroup === groupName) {
@@ -123,6 +128,12 @@ export default function LedgerGroupBalancePage() {
   useEffect(() => {
     loadReport();
   }, []);
+
+  useSyncRefresh({
+    onAnyChange: () => {
+      if (hasGenerated) fetchReport(true);
+    },
+  });
 
   // ── Navigate to Ledger Report ───────────────────────────────────────────────
 

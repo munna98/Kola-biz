@@ -14,6 +14,7 @@ import { RootState } from '@/store';
 import { toast } from 'sonner';
 import { formatDate } from '@/lib/utils';
 import { useMoney } from '@/hooks/useMoney';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface PartyOutstanding {
   party_id: number;
@@ -50,9 +51,9 @@ export default function PartyOutstandingPage() {
   const money = useMoney();
   const companyProfile = useSelector((state: RootState) => state.companyProfile.profile);
 
-  const loadReport = async () => {
+  const fetchReport = async (silent = false) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const [customersData, suppliersData] = await Promise.all([
         invoke<PartyOutstanding[]>('get_party_outstanding', {
           partyType: 'customer',
@@ -66,12 +67,14 @@ export default function PartyOutstandingPage() {
       setCustomers(customersData);
       setSuppliers(suppliersData);
     } catch (error) {
-      toast.error('Failed to load outstanding report');
+      if (!silent) toast.error('Failed to load outstanding report');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadReport = () => fetchReport(false);
 
   const loadInvoiceDetails = async (partyId: number, partyType: 'customer' | 'supplier') => {
     try {
@@ -96,6 +99,15 @@ export default function PartyOutstandingPage() {
     api.customers.list().then(setAllCustomers).catch(console.error);
     api.suppliers.list().then(setAllSuppliers).catch(console.error);
   }, []);
+
+  useSyncRefresh({
+    onAnyChange: () => {
+      fetchReport(true);
+      api.routes.list().then(setRoutes).catch(console.error);
+      api.customers.list().then(setAllCustomers).catch(console.error);
+      api.suppliers.list().then(setAllSuppliers).catch(console.error);
+    },
+  });
 
   const handlePartyClick = (party: PartyOutstanding, type: 'customer' | 'supplier') => {
     setSelectedParty({ id: party.party_id, name: party.party_name, type });

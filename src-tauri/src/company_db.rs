@@ -668,6 +668,7 @@ async fn open_company_pool(db_path: &str) -> Result<SqlitePool, String> {
     let options = SqliteConnectOptions::from_str(&url)
         .map_err(|e| e.to_string())?
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(15))
         .disable_statement_logging();
 
     SqlitePoolOptions::new()

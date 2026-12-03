@@ -21,6 +21,7 @@ import {
 import { useAppNavigation } from '@/hooks/useAppNavigation';
 import { useMoney } from '@/hooks/useMoney';
 import { useMultiCurrencyEnabled } from '@/hooks/useMultiCurrency';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 interface LedgerAccount {
   id: string;
@@ -94,24 +95,24 @@ export default function LedgerReportPage() {
     setViewCurrency('base');
   }, [selectedAccount, hasGenerated]);
 
-  const loadAccounts = async () => {
+  const loadAccounts = async (silent = false) => {
     try {
       const result = await invoke<LedgerAccount[]>('get_chart_of_accounts');
       setAccounts(result);
     } catch (error) {
-      toast.error('Failed to load accounts');
+      if (!silent) toast.error('Failed to load accounts');
       console.error(error);
     }
   };
 
-  const loadLedger = async () => {
+  const fetchLedger = async (silent = false) => {
     if (!selectedAccount) {
-      toast.error('Please select an account');
+      if (!silent) toast.error('Please select an account');
       return;
     }
 
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const result = await invoke<{
         entries: LedgerEntry[];
         opening_balance: number;
@@ -136,12 +137,23 @@ export default function LedgerReportPage() {
         foreignCurrencySymbol: result.foreign_currency_symbol,
       }));
     } catch (error) {
-      toast.error('Failed to load ledger');
+      if (!silent) toast.error('Failed to load ledger');
       console.error(error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+
+  const loadLedger = () => fetchLedger(false);
+
+  useSyncRefresh({
+    onAnyChange: () => {
+      loadAccounts(true);
+      if (selectedAccount && hasGenerated) {
+        fetchLedger(true);
+      }
+    },
+  });
 
   // Foreign currency view helpers
   const hasForeignCurrency = isExportBusiness && 

@@ -11,6 +11,7 @@ import CustomerDialog from '@/components/dialogs/CustomerDialog';
 import RoutesDialog from '@/components/dialogs/RoutesDialog';
 import ImportExcelDialog from '@/components/dialogs/ImportExcelDialog';
 import { usePermissions } from '@/lib/permissions';
+import { useSyncRefresh } from '@/hooks/useSyncRefresh';
 
 export default function CustomersPage() {
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -39,6 +40,11 @@ export default function CustomersPage() {
   };
 
   useEffect(() => { load(); }, [showDeleted]);
+
+  useSyncRefresh({
+    onAnyChange: () => load(),
+    paused: open || importOpen || routesOpen,
+  });
 
   const handleEdit = (c: Customer) => {
     setCustomerToEdit(c);
