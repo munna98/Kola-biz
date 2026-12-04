@@ -1,5 +1,6 @@
 import { configureStore, createSlice, PayloadAction } from '@reduxjs/toolkit';
 import { RolePermissions } from '@/lib/tauri';
+import { DEFAULT_SIDEBAR_ITEMS } from '@/lib/menu-items';
 
 interface NavHistoryEntry {
   section: string;
@@ -40,56 +41,14 @@ const initialNavigationState: VoucherNavigationState = {
   },
 };
 
-const getInitialSidebarItems = () => {
-  const items = JSON.parse(localStorage.getItem('sidebar_items') || 'null');
-  if (!items) {
-    return [
-      'dashboard', 'products', 'customers', 'suppliers', 'employees',
-      'purchase', 'sales', 'payments', 'receipts', 'journal',
-      'opening_stock', 'stock_journal', 'stock_adjustment',
-      'stock_report', 'product_profit', 'transactions', 'expense_report', 'day_book', 'outstanding'
-    ];
-  }
-  if (!items.includes('product_profit')) {
-    const index = items.indexOf('stock_report');
-    if (index !== -1) {
-      items.splice(index + 1, 0, 'product_profit');
-    } else {
-      items.push('product_profit');
-    }
-    localStorage.setItem('sidebar_items', JSON.stringify(items));
-  }
-  if (!items.includes('expense_report')) {
-    const index = items.indexOf('transactions');
-    if (index !== -1) {
-      items.splice(index + 1, 0, 'expense_report');
-    } else {
-      items.push('expense_report');
-    }
-    localStorage.setItem('sidebar_items', JSON.stringify(items));
-  }
-  if (!items.includes('stock_adjustment')) {
-    const index = items.indexOf('stock_journal');
-    if (index !== -1) {
-      items.splice(index + 1, 0, 'stock_adjustment');
-    } else {
-      items.push('stock_adjustment');
-    }
-    localStorage.setItem('sidebar_items', JSON.stringify(items));
-  }
-  return items;
-};
-
-const savedSidebarItems = getInitialSidebarItems();
-
-const _initialSection = savedSidebarItems.includes('dashboard') ? 'dashboard' : 'products';
+const _initialSection = DEFAULT_SIDEBAR_ITEMS.includes('dashboard') ? 'dashboard' : 'products';
 
 const initialState: AppState = {
   sidebarCollapsed: false,
   activeSection: _initialSection,
   activeSectionParams: undefined,
   currentUser: 'Admin',
-  sidebarItems: savedSidebarItems,
+  sidebarItems: DEFAULT_SIDEBAR_ITEMS,
   navHistory: [{ section: _initialSection }],
   navIndex: 0,
 };
@@ -213,8 +172,7 @@ const appSlice = createSlice({
     },
     setSidebarItems: (state, action: PayloadAction<string[]>) => {
       state.sidebarItems = action.payload;
-      localStorage.setItem('sidebar_items', JSON.stringify(action.payload));
-      
+
       // Fallback to products if dashboard is disabled while it was active
       if (state.activeSection === 'dashboard' && !action.payload.includes('dashboard')) {
         state.activeSection = 'products';
@@ -256,6 +214,11 @@ const appSlice = createSlice({
         state.activeSectionParams = entry.params;
       }
     },
+  },
+  extraReducers: (builder) => {
+    builder.addCase(logout, (state) => {
+      state.sidebarItems = DEFAULT_SIDEBAR_ITEMS;
+    });
   },
 });
 

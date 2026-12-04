@@ -1,8 +1,10 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useCallback } from 'react';
 import { Provider, useSelector, useDispatch } from 'react-redux';
 import { store, RootState } from './store';
-import { setAuthLoading, setNeedsCompanySetup, loginSuccess, setIsFirstRun, setCompanyProfile, goBack, setPermissions } from './store';
+import { setAuthLoading, setNeedsCompanySetup, loginSuccess, setIsFirstRun, setCompanyProfile, goBack, setPermissions, setSidebarItems } from './store';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { DEFAULT_SIDEBAR_ITEMS } from './lib/menu-items';
 import { api, mergePermissions, can, triggerManualSync } from './lib/tauri';
 import ProductsPage from './pages/ProductsPage';
 import ServicesPage from './pages/ServicesPage';
@@ -105,6 +107,41 @@ function AppContent() {
     const { isAuthenticated, isLoading, needsCompanySetup, token, isFirstRun, user, permissions } = useSelector((state: RootState) => state.auth);
 
     const lastNavSyncRef = useRef<number>(0);
+
+    const loadSidebarItems = useCallback(async () => {
+        try {
+            const raw = await invoke<string | null>('get_app_setting', { key: 'sidebar_items' });
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
+                    dispatch(setSidebarItems(parsed));
+                    return;
+                }
+            }
+            dispatch(setSidebarItems(DEFAULT_SIDEBAR_ITEMS));
+        } catch (e) {
+            console.error('Failed to load sidebar settings:', e);
+            dispatch(setSidebarItems(DEFAULT_SIDEBAR_ITEMS));
+        }
+    }, [dispatch]);
+
+    // Remove legacy global localStorage key so sidebar settings never bleed across companies
+    useEffect(() => {
+        localStorage.removeItem('sidebar_items');
+    }, []);
+
+    // Load active company's sidebar settings on login/setup completion and cloud sync updates
+    useEffect(() => {
+        if (!isAuthenticated || needsCompanySetup) return;
+        loadSidebarItems();
+
+        const unlisten = listen('sync:data-changed', () => {
+            loadSidebarItems();
+        });
+        return () => {
+            unlisten.then((fn) => fn());
+        };
+    }, [isAuthenticated, needsCompanySetup, loadSidebarItems]);
 
     // When switching to a report, dashboard, or master list, trigger a throttled background sync
     // (at most once every 15s) so fresh cloud data arrives without unmounting the active page.

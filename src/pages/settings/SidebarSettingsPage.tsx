@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
+import { invoke } from '@tauri-apps/api/core';
 import { RootState, setSidebarItems } from '../../store';
 import { ALL_MENU_ITEMS, DEFAULT_SIDEBAR_ITEMS } from '../../lib/menu-items';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -14,6 +15,11 @@ export default function SidebarSettingsPage() {
     
     // Local state for the settings form
     const [selectedItems, setSelectedItems] = useState<string[]>(currentSidebarItems);
+    const [saving, setSaving] = useState(false);
+
+    useEffect(() => {
+        setSelectedItems(currentSidebarItems);
+    }, [currentSidebarItems]);
 
     const handleToggle = (id: string) => {
         setSelectedItems(prev => 
@@ -23,9 +29,20 @@ export default function SidebarSettingsPage() {
         );
     };
 
-    const handleSave = () => {
-        dispatch(setSidebarItems(selectedItems));
-        toast.success('Sidebar settings saved successfully');
+    const handleSave = async () => {
+        setSaving(true);
+        try {
+            await invoke('set_app_setting', {
+                key: 'sidebar_items',
+                value: JSON.stringify(selectedItems),
+            });
+            dispatch(setSidebarItems(selectedItems));
+            toast.success('Sidebar settings saved successfully');
+        } catch (err) {
+            toast.error(`Failed to save sidebar settings: ${String(err)}`);
+        } finally {
+            setSaving(false);
+        }
     };
 
     const handleReset = () => {
@@ -50,8 +67,8 @@ export default function SidebarSettingsPage() {
                     <p className="text-muted-foreground">Customize which items appear in your left sidebar navigation.</p>
                 </div>
                 <div className="flex gap-2">
-                    <Button variant="outline" onClick={handleReset}>Reset to Default</Button>
-                    <Button onClick={handleSave}>Save Changes</Button>
+                    <Button variant="outline" onClick={handleReset} disabled={saving}>Reset to Default</Button>
+                    <Button onClick={handleSave} disabled={saving}>{saving ? 'Saving...' : 'Save Changes'}</Button>
                 </div>
             </div>
 
