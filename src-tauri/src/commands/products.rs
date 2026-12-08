@@ -42,17 +42,30 @@ pub struct CreateProductBrand {
     pub description: Option<String>,
 }
 
-pub(crate) async fn generate_product_code(pool: &SqlitePool) -> Result<String, String> {
+const PRODUCT_CODE_START: i64 = 1001;
+
+fn compute_next_product_code(last_code: Option<i64>) -> String {
+    let next_code = last_code.unwrap_or(0).max(PRODUCT_CODE_START - 1) + 1;
+    next_code.to_string()
+}
+
+async fn generate_product_code_with<'e, E>(executor: E) -> Result<String, String>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     let last_code: Option<i64> = sqlx::query_scalar(
         "SELECT MAX(CAST(code AS INTEGER)) FROM products WHERE code GLOB '[0-9]*'",
     )
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(|e| e.to_string())?
     .flatten();
 
-    let next_code = last_code.unwrap_or(100) + 1;
-    Ok(next_code.to_string())
+    Ok(compute_next_product_code(last_code))
+}
+
+pub(crate) async fn generate_product_code(pool: &SqlitePool) -> Result<String, String> {
+    generate_product_code_with(pool).await
 }
 
 /// Like generate_product_code but runs inside a transaction so it sees
@@ -61,16 +74,7 @@ pub(crate) async fn generate_product_code(pool: &SqlitePool) -> Result<String, S
 pub(crate) async fn generate_product_code_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
 ) -> Result<String, String> {
-    let last_code: Option<i64> = sqlx::query_scalar(
-        "SELECT MAX(CAST(code AS INTEGER)) FROM products WHERE code GLOB '[0-9]*'",
-    )
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .flatten();
-
-    let next_code = last_code.unwrap_or(100) + 1;
-    Ok(next_code.to_string())
+    generate_product_code_with(&mut **tx).await
 }
 
 /// Create a child product (batch) inside an existing transaction.
@@ -2400,4 +2404,73 @@ pub async fn get_product_trace(
         transactions,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn setup_products_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        sqlx::query("CREATE TABLE products (id TEXT PRIMARY KEY, code TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        pool
+    }
+
+    #[test]
+    fn test_compute_next_product_code_starts_at_1001() {
+        assert_eq!(compute_next_product_code(None), "1001");
+        assert_eq!(compute_next_product_code(Some(101)), "1001");
+        assert_eq!(compute_next_product_code(Some(999)), "1001");
+        assert_eq!(compute_next_product_code(Some(1000)), "1001");
+        assert_eq!(compute_next_product_code(Some(1001)), "1002");
+        assert_eq!(compute_next_product_code(Some(1234)), "1235");
+    }
+
+    #[tokio::test]
+    async fn test_generate_product_code_pool_and_tx() {
+        let pool = setup_products_pool().await;
+
+        assert_eq!(generate_product_code(&pool).await.unwrap(), "1001");
+
+        // Non-numeric codes should not affect numeric start
+        sqlx::query("INSERT INTO products (id, code) VALUES ('p0', 'SHIRT-M')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(generate_product_code(&pool).await.unwrap(), "1001");
+
+        // Existing legacy code below 1001 should still jump to 1001
+        sqlx::query("INSERT INTO products (id, code) VALUES ('p1', '101')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(generate_product_code(&pool).await.unwrap(), "1001");
+
+        // Sequential increment inside a transaction
+        let mut tx = pool.begin().await.unwrap();
+        let c1 = generate_product_code_in_tx(&mut tx).await.unwrap();
+        assert_eq!(c1, "1001");
+        sqlx::query("INSERT INTO products (id, code) VALUES ('p2', ?)")
+            .bind(&c1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        let c2 = generate_product_code_in_tx(&mut tx).await.unwrap();
+        assert_eq!(c2, "1002");
+        tx.commit().await.unwrap();
+
+        assert_eq!(generate_product_code(&pool).await.unwrap(), "1002");
+    }
+}
+
 
