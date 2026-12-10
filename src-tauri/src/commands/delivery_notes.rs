@@ -223,16 +223,12 @@ pub async fn create_delivery_note(
     );
     let tax_inclusive = note.tax_inclusive.unwrap_or(false);
     let gst_disabled_by_voucher = note.gst_disabled.unwrap_or(false);
-    let gst_enabled_globally: bool = sqlx::query_scalar::<_, String>(
-        "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
+    let gst_enabled_for_voucher = crate::commands::tax_utils::is_gst_enabled_for_voucher(
+        &mut tx,
+        "delivery_note",
     )
-    .fetch_optional(&mut *tx)
-    .await
-    .ok()
-    .flatten()
-    .map(|v| v == "true")
-    .unwrap_or(false);
-    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_globally;
+    .await;
+    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_for_voucher;
 
     let mut prepared_lines = Vec::new();
     for item in &note.items {
@@ -381,16 +377,12 @@ pub async fn update_delivery_note(
     );
     let tax_inclusive = note.tax_inclusive.unwrap_or(false);
     let gst_disabled_by_voucher = note.gst_disabled.unwrap_or(false);
-    let gst_enabled_globally: bool = sqlx::query_scalar::<_, String>(
-        "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
+    let gst_enabled_for_voucher = crate::commands::tax_utils::is_gst_enabled_for_voucher(
+        &mut tx,
+        "delivery_note",
     )
-    .fetch_optional(&mut *tx)
-    .await
-    .ok()
-    .flatten()
-    .map(|v| v == "true")
-    .unwrap_or(false);
-    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_globally;
+    .await;
+    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_for_voucher;
 
     let mut prepared_lines = Vec::new();
     for item in &note.items {

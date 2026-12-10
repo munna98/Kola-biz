@@ -140,7 +140,10 @@ export default function PurchaseReturnPage() {
                 if (roundOffStrategyVal === 'down') {
                     setRoundOffStrategy('down');
                 }
-                if (gstSettings?.gst_enabled) {
+                const effectiveGstEnabled = settingsData?.enableTax !== undefined
+                    ? settingsData.enableTax
+                    : !!gstSettings?.gst_enabled;
+                if (effectiveGstEnabled) {
                     setGstSlabs(slabsData);
                 }
                 if (settingsData) setVoucherSettings(settingsData);

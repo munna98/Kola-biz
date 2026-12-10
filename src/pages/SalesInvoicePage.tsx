@@ -273,8 +273,11 @@ export default function SalesInvoicePage() {
         setGlobalAutoRoundOff(isRoundOffDefault);
         setAutoRoundOff(isRoundOffDefault);
         setRoundOffStrategy(roundOffStrategyVal === 'down' ? 'down' : 'standard');
-        // Only show GST columns if GST is enabled in settings
-        if (gstSettings?.gst_enabled) {
+        // Only show GST columns if GST is enabled for this voucher type (or globally if unset)
+        const effectiveGstEnabled = settingsData?.enableTax !== undefined
+          ? settingsData.enableTax
+          : !!gstSettings?.gst_enabled;
+        if (effectiveGstEnabled) {
           setGstSlabs(slabsData);
         }
         setMarginSchemeEnabled(gstSettings?.margin_scheme_enabled === true);

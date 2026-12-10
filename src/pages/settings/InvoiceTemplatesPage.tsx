@@ -94,6 +94,7 @@ const VOUCHER_TYPE_OPTIONS = [
     { value: 'sales_return', label: 'Sales Return' },
     { value: 'delivery_note', label: 'Delivery Note' },
     { value: 'purchase_invoice', label: 'Purchase Invoice' },
+    { value: 'purchase_return', label: 'Purchase Return' },
     { value: 'payment', label: 'Payment Voucher' },
     { value: 'receipt', label: 'Receipt Voucher' },
 ];
@@ -223,6 +224,7 @@ export function InvoiceTemplatesPage() {
             case 'sales_quotation': return 'Sales Quotation';
             case 'sales_return': return 'Sales Return';
             case 'purchase_invoice': return 'Purchase Invoice';
+            case 'purchase_return': return 'Purchase Return';
             case 'payment': return 'Payment Voucher';
             case 'receipt': return 'Receipt Voucher';
             default: return type.replace('_', ' ').toUpperCase();
@@ -321,7 +323,7 @@ export function InvoiceTemplatesPage() {
                         <Card key={type}>
                         <CardHeader>
                             <CardTitle className="text-lg flex items-center gap-2">
-                                {type === 'sales_invoice' || type === 'sales_quotation' || type === 'purchase_invoice' || type === 'sales_return' ? (
+                                {type === 'sales_invoice' || type === 'sales_quotation' || type === 'purchase_invoice' || type === 'sales_return' || type === 'purchase_return' ? (
                                     <IconFileInvoice size={20} />
                                 ) : (
                                     <IconReceipt size={20} />

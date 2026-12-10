@@ -166,7 +166,10 @@ export default function DeliveryNotePage() {
         setEmployees(employeesData.filter((e: Employee) => e.status === 'active'));
         setServices(servicesData);
         setMasterProductsEnabled(masterSettingVal === 'true');
-        if (gstSettings?.gst_enabled) {
+        const effectiveGstEnabled = settingsData?.enableTax !== undefined
+          ? settingsData.enableTax
+          : !!gstSettings?.gst_enabled;
+        if (effectiveGstEnabled) {
           setGstSlabs(slabsData);
         }
 

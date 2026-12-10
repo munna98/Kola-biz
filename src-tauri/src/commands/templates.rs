@@ -1,5 +1,6 @@
 use crate::commands::entries::{PaymentVoucher, ReceiptVoucher};
 use crate::commands::tax_utils;
+use crate::commands::purchase_returns::PurchaseReturn;
 use crate::commands::sales_returns::SalesReturn;
 use crate::template_engine::TemplateEngine;
 use once_cell::sync::Lazy;
@@ -351,6 +352,7 @@ pub async fn render_invoice(
         "sales_quotation" => get_sales_quotation_data(&pool, voucher_id).await?,
         "delivery_note" => get_delivery_note_data(&pool, voucher_id).await?,
         "sales_return" => get_sales_return_data(&pool, voucher_id).await?,
+        "purchase_return" => get_purchase_return_data(&pool, voucher_id).await?,
         "payment" => get_payment_data(&pool, voucher_id).await?,
         "receipt" => get_receipt_data(&pool, voucher_id).await?,
         _ => return Err("Unsupported voucher type".to_string()),
@@ -701,11 +703,17 @@ pub async fn reset_template_to_default(
     // Also immediately restore the original HTML from embedded resources
     // by re-running the seed for this specific template
     let (html_str, css_str) = match template_number.as_str() {
-        "TPL-SI-001" | "TPL-PI-001" | "TPL-SR-001" => {
+        "TPL-SI-001" | "TPL-PI-001" | "TPL-SR-001" | "TPL-PR-001" => {
             let html = include_str!("../../resources/templates/a4_professional.html");
             let css = include_str!("../../resources/templates/a4_professional.css");
             if template_number == "TPL-SR-001" {
                 let html_replaced = html.replace("INVOICE", "CREDIT NOTE").replace("Invoice No:", "Return No:").replace("invoice", "sales_return");
+                (html_replaced, css.to_string())
+            } else if template_number == "TPL-PR-001" {
+                let html_replaced = html
+                    .replace(">INVOICE<", ">DEBIT NOTE<")
+                    .replace("Invoice No:", "Debit Note No:")
+                    .replace("Bill To:", "Supplier:");
                 (html_replaced, css.to_string())
             } else {
                 (html.to_string(), css.to_string())
@@ -732,11 +740,20 @@ pub async fn reset_template_to_default(
             let css = include_str!("../../resources/templates/minimal_clean.css");
             (html.to_string(), css.to_string())
         }
-        "TPL-SI-GST-001" | "TPL-PI-GST-001" | "TPL-SR-GST-001" => {
+        "TPL-SI-GST-001" | "TPL-PI-GST-001" | "TPL-SR-GST-001" | "TPL-PR-GST-001" => {
             let html = include_str!("../../resources/templates/tax_invoice_gst.html");
             let css = include_str!("../../resources/templates/tax_invoice_gst.css");
             if template_number == "TPL-SR-GST-001" {
                 let html_replaced = html.replace("TAX INVOICE", "CREDIT NOTE").replace("Invoice No:", "Credit Note No:").replace("invoice", "sales_return");
+                (html_replaced, css.to_string())
+            } else if template_number == "TPL-PR-GST-001" {
+                let html_replaced = html
+                    .replace("Tax Invoice", "Debit Note")
+                    .replace("Invoice No.", "Debit Note No.")
+                    .replace("Buyer (Bill to)", "Party (Supplier)")
+                    .replace("Consignee (Ship to)", "Supplier (Ship to)")
+                    .replace("this invoice", "this debit note")
+                    .replace("Computer Generated Invoice", "Computer Generated Debit Note");
                 (html_replaced, css.to_string())
             } else {
                 (html.to_string(), css.to_string())
@@ -2617,6 +2634,377 @@ async fn get_sales_return_data(
     }
 }
 
+async fn get_purchase_return_data(
+    pool: &SqlitePool,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let invoice = sqlx::query_as::<_, PurchaseReturn>(
+        "SELECT 
+            v.id,
+            v.voucher_no,
+            v.voucher_date,
+            v.party_id as supplier_id,
+            coa.account_name as supplier_name,
+            v.party_type,
+            v.reference,
+            v.total_amount,
+            COALESCE(SUM(vi.tax_amount), 0) as tax_amount,
+            COALESCE(v.freight_charge, 0.0) as freight_charge,
+            COALESCE(v.round_off, 0.0) as round_off,
+            COALESCE(v.grand_total, ROUND(COALESCE(v.subtotal, v.total_amount, 0) - COALESCE(v.discount_amount, 0) + COALESCE(v.tax_amount, COALESCE(SUM(vi.tax_amount), 0), 0) + COALESCE(v.freight_charge, 0.0) + COALESCE(v.round_off, 0.0), 2)) as grand_total,
+            v.discount_rate,
+            v.discount_amount,
+            v.narration,
+            v.status,
+            v.created_at,
+            v.deleted_at,
+            COALESCE(v.tax_inclusive, 0) as tax_inclusive,
+            COALESCE(v.gst_disabled, 0) as gst_disabled,
+            v.currency_id,
+            v.exchange_rate,
+            v.foreign_total,
+            cur.code as foreign_currency_code,
+            cur.symbol as foreign_currency_symbol
+         FROM vouchers v
+         LEFT JOIN chart_of_accounts coa ON v.party_id = coa.id
+         LEFT JOIN voucher_items vi ON v.id = vi.voucher_id
+         LEFT JOIN currencies cur ON v.currency_id = cur.id
+         WHERE v.id = ? AND v.voucher_type = 'purchase_return' AND v.deleted_at IS NULL
+         GROUP BY v.id",
+    )
+    .bind(&id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "Purchase return not found".to_string())?;
+
+    let items = sqlx::query_as::<_, crate::commands::invoices::PurchaseInvoiceItem>(
+        "SELECT vi.*,
+                COALESCE(p.code, s.code) as product_code,
+                COALESCE(p.name, s.name) as product_name
+         FROM voucher_items vi
+         LEFT JOIN products p ON vi.product_id = p.id
+         LEFT JOIN services s ON vi.service_id = s.id
+         WHERE vi.voucher_id = ?",
+    )
+    .bind(&id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Fetch forex info for this voucher (if any)
+    let forex_info: Option<(Option<String>, f64, f64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT v.currency_id, COALESCE(v.exchange_rate, 1.0), COALESCE(v.foreign_total, 0),
+                cur.code, cur.symbol, cur.name
+         FROM vouchers v
+         LEFT JOIN currencies cur ON v.currency_id = cur.id
+         WHERE v.id = ?"
+    )
+    .bind(&id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
+
+    let (forex_currency_id, forex_rate, forex_foreign_total, forex_code, forex_symbol, forex_name) =
+        forex_info.unwrap_or((None, 1.0, 0.0, None, None, None));
+    let is_foreign_currency = forex_currency_id.is_some() && forex_code.as_deref().unwrap_or("INR") != "INR";
+    let safe_forex_rate = if forex_rate > 0.0001 { forex_rate } else { 1.0 };
+
+    let coa_details: Option<(Option<String>, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT party_id, account_name, gstin, address_line_1, state, city, postal_code FROM chart_of_accounts WHERE id = ?"
+    )
+    .bind(&invoice.supplier_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
+
+    let mut real_supplier_id = None;
+    let mut account_name = String::new();
+    let mut gst_extra: Option<(Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = None;
+
+    if let Some((pid, name, gstin, addr, st, cty, pc)) = coa_details {
+        real_supplier_id = pid;
+        account_name = name;
+        if gstin.is_some() || addr.is_some() || st.is_some() {
+            gst_extra = Some((gstin, addr, st, cty, pc));
+        }
+    }
+
+    if gst_extra.is_none() {
+        if let Some(ref sid) = real_supplier_id {
+            gst_extra = sqlx::query_as("SELECT gstin, address_line_1, state, city, postal_code FROM suppliers WHERE id = ?")
+                .bind(sid).fetch_optional(pool).await.unwrap_or(None);
+        } else {
+            gst_extra = sqlx::query_as("SELECT gstin, address_line_1, state, city, postal_code FROM suppliers WHERE name = ?")
+                .bind(&account_name).fetch_optional(pool).await.unwrap_or(None);
+        }
+    }
+
+    let supplier = if let Some(ref sid) = real_supplier_id {
+        crate::commands::parties::get_supplier_with_pool(pool, sid).await.ok()
+    } else {
+        None
+    };
+
+    let company = crate::commands::company::get_company_profile_with_pool(pool).await.ok();
+    let company_state = company.as_ref().and_then(|c| c.state.clone()).unwrap_or_default();
+
+    let account_id = invoice.supplier_id.clone();
+    let balance_res: (f64, f64) = sqlx::query_as(
+        "SELECT 
+            COALESCE(SUM(je.debit), 0.0) as total_debit, 
+            COALESCE(SUM(je.credit), 0.0) as total_credit
+            FROM journal_entries je
+            JOIN vouchers v ON je.voucher_id = v.id
+            WHERE je.account_id = ? 
+            AND (v.voucher_date < ? OR (v.voucher_date = ? AND v.id < ?))
+            AND v.deleted_at IS NULL",
+    )
+    .bind(&account_id)
+    .bind(&invoice.voucher_date)
+    .bind(&invoice.voucher_date)
+    .bind(&id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or((0.0, 0.0));
+
+    let old_balance = balance_res.0 - balance_res.1;
+    let paid_amount: f64 = 0.0;
+    let tax_inclusive: bool = invoice.tax_inclusive != 0;
+
+    let item_meta: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT vi.id,
+                COALESCE(vi.hsn_sac_code, p.hsn_sac_code) as hsn_sac_code,
+                u.symbol as unit
+         FROM voucher_items vi
+         LEFT JOIN products p ON vi.product_id = p.id
+         LEFT JOIN units u ON vi.unit_id = u.id
+         WHERE vi.voucher_id = ?",
+    )
+    .bind(&id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let meta_map: std::collections::HashMap<String, (String, String)> = item_meta
+        .into_iter()
+        .map(|(iid, hsn, unit)| (iid, (hsn.unwrap_or_default(), unit.unwrap_or_default())))
+        .collect();
+
+    let origin_country = "India".to_string();
+
+    let formatted_items: Vec<serde_json::Value> = items
+        .into_iter()
+        .map(|item| {
+            let mut item_val = serde_json::to_value(&item).unwrap_or(json!({}));
+            if let Some(obj) = item_val.as_object_mut() {
+                obj.insert("country_of_origin".to_string(), json!(origin_country));
+                let taxable_amt = item.net_amount;
+                let item_level_taxable_amt = round2((item.amount - item.discount_amount).max(0.0));
+                let display_amt = item.amount;
+                let tax_rate = if item.resolved_gst_rate > 0.0 { item.resolved_gst_rate } else { item.tax_rate };
+
+                let (base_amt, tax_amt, ex_tax_rate) = (taxable_amt, item.tax_amount, item.rate);
+                let display_base = display_amt;
+
+                let inclusive_rate = if tax_inclusive && tax_rate > 0.0 { round2(item.rate * (1.0 + tax_rate / 100.0)) } else { item.rate };
+                let inclusive_amount = if tax_inclusive && tax_rate > 0.0 { round2(display_amt * (1.0 + tax_rate / 100.0)) } else { display_amt };
+                obj.insert("inclusive_rate".to_string(), json!(inclusive_rate));
+                obj.insert("inclusive_amount".to_string(), json!(inclusive_amount));
+
+                obj.insert("rate".to_string(), json!(round2(ex_tax_rate)));
+                obj.insert("amount".to_string(), json!(round2(display_base)));
+                obj.insert("base_amount".to_string(), json!(round2(base_amt)));
+                obj.insert("ex_tax_rate".to_string(), json!(round2(ex_tax_rate)));
+                obj.insert("tax_inclusive".to_string(), json!(tax_inclusive));
+
+                let total = item_level_taxable_amt * (1.0 + tax_rate / 100.0);
+                obj.insert("total".to_string(), json!(round2(total)));
+
+                let less_quantity = round3((item.count as f64) * item.deduction_per_unit);
+                obj.insert("less_quantity".to_string(), json!(less_quantity));
+
+                let (hsn, unit) = meta_map.get(&item.id).cloned().unwrap_or_default();
+                obj.insert("hsn_sac_code".to_string(), json!(hsn));
+                obj.insert("unit".to_string(), json!(unit));
+
+                let party_state = gst_extra.as_ref().and_then(|e| e.2.clone()).unwrap_or_default();
+                let is_inter = tax_utils::is_inter_state(Some(&company_state), Some(&party_state));
+                let total_rate = tax_rate;
+
+                if item.cgst_rate > 0.0 || item.sgst_rate > 0.0 || item.igst_rate > 0.0 {
+                    obj.insert("cgst_rate".to_string(), json!(item.cgst_rate));
+                    obj.insert("sgst_rate".to_string(), json!(item.sgst_rate));
+                    obj.insert("igst_rate".to_string(), json!(item.igst_rate));
+                    obj.insert("cgst_amount".to_string(), json!(round2(item.cgst_amount)));
+                    obj.insert("sgst_amount".to_string(), json!(round2(item.sgst_amount)));
+                    obj.insert("igst_amount".to_string(), json!(round2(item.igst_amount)));
+                } else if is_inter {
+                    obj.insert("cgst_rate".to_string(), json!(0.0));
+                    obj.insert("sgst_rate".to_string(), json!(0.0));
+                    obj.insert("igst_rate".to_string(), json!(total_rate));
+                    obj.insert("cgst_amount".to_string(), json!(0.0));
+                    obj.insert("sgst_amount".to_string(), json!(0.0));
+                    obj.insert("igst_amount".to_string(), json!(round2(tax_amt)));
+                } else {
+                    obj.insert("cgst_rate".to_string(), json!(total_rate / 2.0));
+                    obj.insert("sgst_rate".to_string(), json!(total_rate / 2.0));
+                    obj.insert("igst_rate".to_string(), json!(0.0));
+                    obj.insert("cgst_amount".to_string(), json!(round2(tax_amt / 2.0)));
+                    obj.insert("sgst_amount".to_string(), json!(round2(tax_amt / 2.0)));
+                    obj.insert("igst_amount".to_string(), json!(0.0));
+                }
+            }
+            item_val
+        })
+        .collect();
+
+    if let Some(mut invoice_val) = serde_json::to_value(&invoice).ok() {
+        if let Some(obj) = invoice_val.as_object_mut() {
+            obj.insert(
+                "items".to_string(),
+                serde_json::to_value(formatted_items.clone()).unwrap_or(json!([])),
+            );
+
+            if let Some(c) = company {
+                obj.insert("company".to_string(), serde_json::to_value(c).unwrap_or(json!({})));
+            }
+
+            let (party_gstin, party_state, party_address_1, party_city, party_postal) =
+                if let Some((g, a1, s, c, p)) = &gst_extra {
+                    (
+                        g.clone().unwrap_or_default(),
+                        s.clone().unwrap_or_default(),
+                        a1.clone().unwrap_or_default(),
+                        c.clone().unwrap_or_default(),
+                        p.clone().unwrap_or_default(),
+                    )
+                } else {
+                    (String::new(), String::new(), String::new(), String::new(), String::new())
+                };
+
+            let party_state_code = tax_utils::state_code_from_gstin(
+                if party_gstin.is_empty() { None } else { Some(&party_gstin) },
+            );
+
+            let party_obj = if let Some(sup) = supplier {
+                json!({
+                    "name": sup.name,
+                    "address": sup.address_line_1.clone(),
+                    "address_line_1": if party_address_1.is_empty() { sup.address_line_1.clone() } else { Some(party_address_1.clone()) },
+                    "phone": sup.phone,
+                    "email": sup.email,
+                    "gstin": if party_gstin.is_empty() { None } else { Some(party_gstin.clone()) },
+                    "state": if party_state.is_empty() { None } else { Some(party_state.clone()) },
+                    "city": if party_city.is_empty() { None } else { Some(party_city.clone()) },
+                    "postal_code": if party_postal.is_empty() { None } else { Some(party_postal.clone()) },
+                    "state_code": &party_state_code,
+                })
+            } else {
+                json!({
+                    "name": invoice.supplier_name,
+                    "address": Option::<String>::None,
+                    "address_line_1": Option::<String>::None,
+                    "phone": Option::<String>::None,
+                    "email": Option::<String>::None,
+                    "gstin": Option::<String>::None,
+                    "state": Option::<String>::None,
+                    "city": Option::<String>::None,
+                    "postal_code": Option::<String>::None,
+                    "state_code": "",
+                })
+            };
+
+            obj.insert("party".to_string(), party_obj.clone());
+            obj.insert("ship_to".to_string(), party_obj);
+
+            let bill_discount = if is_foreign_currency {
+                round2(invoice.discount_amount.unwrap_or(0.0) / safe_forex_rate)
+            } else {
+                invoice.discount_amount.unwrap_or(0.0)
+            };
+            let freight_charge = if is_foreign_currency {
+                round2(invoice.freight_charge / safe_forex_rate)
+            } else {
+                invoice.freight_charge
+            };
+            let round_off = if is_foreign_currency {
+                round2(invoice.round_off / safe_forex_rate)
+            } else {
+                invoice.round_off
+            };
+            let tax_amount = if is_foreign_currency {
+                round2(invoice.tax_amount / safe_forex_rate)
+            } else {
+                invoice.tax_amount
+            };
+            let grand_total = if is_foreign_currency {
+                if forex_foreign_total > 0.0 { forex_foreign_total } else { round2(invoice.grand_total / safe_forex_rate) }
+            } else {
+                invoice.grand_total
+            };
+            let subtotal = round2(grand_total - tax_amount - freight_charge - round_off + bill_discount);
+            let total_item_discount: f64 = formatted_items.iter()
+                .filter_map(|item| item.get("discount_amount").and_then(|v| v.as_f64()))
+                .sum();
+            let total_discount = round2(total_item_discount + bill_discount);
+            let subtotal_gross = round2(subtotal + total_item_discount);
+            obj.insert("subtotal".to_string(), json!(round2(subtotal)));
+            obj.insert("subtotal_gross".to_string(), json!(subtotal_gross));
+            obj.insert("freight_charge".to_string(), json!(round2(freight_charge)));
+            obj.insert("has_freight_charge".to_string(), json!(freight_charge > 0.0));
+            obj.insert("round_off".to_string(), json!(round2(round_off)));
+            obj.insert("has_round_off".to_string(), json!(round_off.abs() > 0.001));
+            obj.insert("tax_total".to_string(), json!(tax_amount));
+            obj.insert("tax_inclusive".to_string(), json!(tax_inclusive));
+            obj.insert("has_discount".to_string(), json!(bill_discount > 0.0));
+            obj.insert("bill_discount".to_string(), json!(round2(bill_discount)));
+            obj.insert("total_item_discount".to_string(), json!(round2(total_item_discount)));
+            obj.insert("has_item_discount".to_string(), json!(total_item_discount > 0.001));
+            obj.insert("total_discount".to_string(), json!(total_discount));
+            obj.insert("has_any_discount".to_string(), json!(total_discount > 0.001));
+            obj.insert("grand_total".to_string(), json!(grand_total));
+
+            let formatted_return_items: Vec<serde_json::Value> = Vec::new();
+            let return_total = 0.0;
+            obj.insert("return_items".to_string(), serde_json::to_value(&formatted_return_items).unwrap_or(json!([])));
+            obj.insert("return_total".to_string(), json!(round2(return_total)));
+            obj.insert("has_returns".to_string(), json!(false));
+            obj.insert("net_payable".to_string(), json!(round2(grand_total.max(0.0))));
+
+            let is_cash = is_cash_or_bank_party(pool, &invoice.supplier_id, &invoice.supplier_name).await;
+            obj.insert("is_cash".to_string(), json!(is_cash));
+
+            obj.insert("old_balance".to_string(), json!(old_balance));
+            obj.insert("paid_amount".to_string(), json!(paid_amount));
+
+            let balance_due = old_balance + grand_total;
+            obj.insert("balance_due".to_string(), json!(balance_due));
+            obj.insert("total_balance".to_string(), json!(balance_due));
+
+            obj.insert("voucher_type".to_string(), json!("purchase_return"));
+
+            // ======= Forex / Multi-Currency Context =======
+            obj.insert("is_foreign_currency".to_string(), json!(is_foreign_currency));
+            obj.insert("currency_code".to_string(), json!(forex_code.as_deref().unwrap_or("")));
+            obj.insert("currency_symbol".to_string(), json!(forex_symbol.as_deref().unwrap_or("")));
+            obj.insert("currency_name".to_string(), json!(forex_name.as_deref().unwrap_or("")));
+            obj.insert("exchange_rate".to_string(), json!(forex_rate));
+            obj.insert("foreign_total".to_string(), json!(forex_foreign_total));
+            obj.insert("base_grand_total".to_string(), json!(invoice.grand_total));
+
+            let inter_state = tax_utils::is_inter_state(
+                Some(&company_state),
+                Some(&party_state),
+            );
+            inject_gst_context(obj, pool, &id, &formatted_items, inter_state).await;
+        }
+        Ok(invoice_val)
+    } else {
+        Err("Failed to serialize purchase return".to_string())
+    }
+}
+
 
 async fn get_payment_data(
     pool: &SqlitePool,
@@ -2947,20 +3335,9 @@ async fn inject_gst_context(
     items: &[serde_json::Value],
     is_inter_state: bool,
 ) {
-    // 1. GST enabled setting
-    let gst_enabled: bool = sqlx::query_scalar::<_, String>(
-        "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
-    )
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .map(|v| v == "true")
-    .unwrap_or(false);
-
-    // 2. e-Invoice and Margin Scheme fields from voucher
-    let einv: Option<(Option<String>, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
-        "SELECT irn, ack_no, ack_date, is_margin_scheme_invoice FROM vouchers WHERE id = ?",
+    // 1. e-Invoice, Margin Scheme, and voucher_type from voucher
+    let einv: Option<(Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT irn, ack_no, ack_date, is_margin_scheme_invoice, voucher_type FROM vouchers WHERE id = ?",
     )
     .bind(voucher_id)
     .fetch_optional(pool)
@@ -2968,8 +3345,22 @@ async fn inject_gst_context(
     .ok()
     .flatten();
 
-    let (irn, ack_no, ack_date, is_margin) = einv.unwrap_or((None, None, None, None));
+    let (irn, ack_no, ack_date, is_margin, vtype_opt) = einv.unwrap_or((None, None, None, None, None));
     let is_margin_scheme = is_margin.unwrap_or(0) == 1;
+
+    // 2. GST enabled setting (per-voucher override or global fallback)
+    let gst_enabled: bool = match vtype_opt.as_deref() {
+        Some(vt) => crate::commands::tax_utils::is_gst_enabled_for_voucher_pool(pool, vt).await,
+        None => sqlx::query_scalar::<_, String>(
+            "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
+        )
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .map(|v| v == "true")
+        .unwrap_or(false),
+    };
 
     obj.insert("gst_enabled".to_string(), json!(gst_enabled));
     obj.insert("is_inter_state".to_string(), json!(is_inter_state));

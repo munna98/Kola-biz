@@ -2384,6 +2384,7 @@ pub struct StockSummary {
     pub unit_symbol: String,
     pub current_stock: f64,
     pub average_rate: f64,
+    pub sales_rate: f64,
     pub stock_value: f64,
     pub last_purchase_date: Option<String>,
     pub last_sale_date: Option<String>,
@@ -2435,6 +2436,7 @@ pub async fn get_stock_report(
                  AND v2.deleted_at IS NULL),
                 0
             ) AS REAL) as average_rate,
+            CAST(COALESCE(p.sales_rate, 0) AS REAL) as sales_rate,
             (
                 SELECT MAX(v.voucher_date)
                 FROM stock_movements sm3
@@ -2476,6 +2478,7 @@ pub async fn get_stock_report(
             String,
             f64,
             f64,
+            f64,
             Option<String>,
             Option<String>,
         ),
@@ -2497,7 +2500,7 @@ pub async fn get_stock_report(
     Ok(rows
         .into_iter()
         .map(
-            |(id, code, name, group, unit, stock, avg_rate, last_purchase, last_sale)| {
+            |(id, code, name, group, unit, stock, avg_rate, sales_rate, last_purchase, last_sale)| {
                 StockSummary {
                     product_id: id,
                     product_code: code,
@@ -2506,6 +2509,7 @@ pub async fn get_stock_report(
                     unit_symbol: unit,
                     current_stock: stock,
                     average_rate: avg_rate,
+                    sales_rate,
                     stock_value: stock * avg_rate,
                     last_purchase_date: last_purchase,
                     last_sale_date: last_sale,

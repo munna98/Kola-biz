@@ -177,8 +177,11 @@ export default function SalesQuotationPage() {
         setEmployees(employeesData.filter((e: Employee) => e.status === 'active'));
         setServices(servicesData);
         setMasterProductsEnabled(masterSettingVal === 'true');
-        // Only show GST columns if GST is enabled in settings
-        if (gstSettings?.gst_enabled) {
+        // Only show GST columns if GST is enabled for this voucher type (or globally if unset)
+        const effectiveGstEnabled = settingsData?.enableTax !== undefined
+          ? settingsData.enableTax
+          : !!gstSettings?.gst_enabled;
+        if (effectiveGstEnabled) {
           setGstSlabs(slabsData);
         }
 

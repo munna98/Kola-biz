@@ -5,6 +5,7 @@ import { useAppNavigation } from '@/hooks/useAppNavigation';
 import { invoke } from '@tauri-apps/api/core';
 import * as XLSX from 'xlsx';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent } from '@/components/ui/card';
@@ -37,6 +38,7 @@ interface StockSummary {
     unit_symbol: string;
     current_stock: number;
     average_rate: number;
+    sales_rate: number;
     stock_value: number;
     last_purchase_date: string | null;
     last_sale_date: string | null;
@@ -71,6 +73,7 @@ export default function StockReportPage() {
     const [selectedGroup, setSelectedGroup] = useState<string>('all');
     const [stockFilter, setStockFilter] = useState<'all' | 'positive' | 'negative' | 'zero'>('all');
     const [searchQuery, setSearchQuery] = useState('');
+    const [showSalesRate, setShowSalesRate] = useState(false);
     const [expandedProduct, setExpandedProduct] = useState<string | null>(null);
     const [movements, setMovements] = useState<StockMovement[]>([]);
     const [movementsLoading, setMovementsLoading] = useState(false);
@@ -216,6 +219,7 @@ export default function StockReportPage() {
                 total_products: totalProducts,
                 total_qty: totalQty,
                 total_value: totalValue,
+                show_sales_rate: showSalesRate,
                 items: filteredStockData.map(s => ({
                     product_code: s.product_code,
                     product_name: s.product_name,
@@ -223,6 +227,7 @@ export default function StockReportPage() {
                     unit_symbol: s.unit_symbol,
                     current_stock: s.current_stock,
                     average_rate: s.average_rate,
+                    sales_rate: s.sales_rate,
                     stock_value: s.stock_value,
                     last_purchase_date: s.last_purchase_date || '',
                     last_sale_date: s.last_sale_date || '',
@@ -266,6 +271,7 @@ export default function StockReportPage() {
                 'Unit',
                 'Stock Qty',
                 `Avg Rate (${currencyCode})`,
+                ...(showSalesRate ? [`Sales Rate (${currencyCode})`] : []),
                 `Stock Value (${currencyCode})`,
                 'Last Purchase',
                 'Last Sale',
@@ -280,6 +286,7 @@ export default function StockReportPage() {
                     item.unit_symbol,
                     item.current_stock,
                     item.average_rate,
+                    ...(showSalesRate ? [item.sales_rate] : []),
                     item.stock_value,
                     item.last_purchase_date ? formatDate(item.last_purchase_date) : '-',
                     item.last_sale_date ? formatDate(item.last_sale_date) : '-',
@@ -291,6 +298,7 @@ export default function StockReportPage() {
                 `TOTAL (${totalProducts} items)`, '', '', '',
                 totalQty,
                 '',
+                ...(showSalesRate ? [''] : []),
                 totalValue,
                 '', '',
             ]);
@@ -303,6 +311,7 @@ export default function StockReportPage() {
                 { wch: 8  }, // Unit
                 { wch: 12 }, // Stock Qty
                 { wch: 18 }, // Avg Rate
+                ...(showSalesRate ? [{ wch: 18 }] : []), // Sales Rate
                 { wch: 18 }, // Stock Value
                 { wch: 16 }, // Last Purchase
                 { wch: 14 }, // Last Sale
@@ -432,6 +441,16 @@ export default function StockReportPage() {
                             )}
                         </div>
                     </div>
+                    <div className="flex items-center gap-2 pb-2">
+                        <Checkbox
+                            id="stock-report-sales-rate"
+                            checked={showSalesRate}
+                            onCheckedChange={(checked) => setShowSalesRate(checked === true)}
+                        />
+                        <Label htmlFor="stock-report-sales-rate" className="text-sm font-medium cursor-pointer">
+                            Sales Rate
+                        </Label>
+                    </div>
                     <Button onClick={loadReport} size="sm">
                         Generate Report
                     </Button>
@@ -466,6 +485,9 @@ export default function StockReportPage() {
                                             <th className="p-3 text-center text-sm font-semibold">Unit</th>
                                             <th className="p-3 text-right text-sm font-semibold">Stock</th>
                                             <th className="p-3 text-right text-sm font-semibold">Avg Rate</th>
+                                            {showSalesRate && (
+                                                <th className="p-3 text-right text-sm font-semibold">Sales Rate</th>
+                                            )}
                                             <th className="p-3 text-right text-sm font-semibold">Value</th>
                                             <th className="p-3 text-center text-sm font-semibold">Last Purchase</th>
                                             <th className="p-3 text-center text-sm font-semibold">Last Sale</th>
@@ -474,7 +496,7 @@ export default function StockReportPage() {
                                     <tbody>
                                         {filteredStockData.length === 0 ? (
                                             <tr>
-                                                <td colSpan={10} className="p-8 text-center text-muted-foreground">
+                                                <td colSpan={showSalesRate ? 11 : 10} className="p-8 text-center text-muted-foreground">
                                                     {searchQuery ? 'No products found matching your search' : 'No stock data available'}
                                                 </td>
                                             </tr>
@@ -505,6 +527,11 @@ export default function StockReportPage() {
                                                         <td className="p-3 text-right font-mono text-sm">
                                                             {money(item.average_rate)}
                                                         </td>
+                                                        {showSalesRate && (
+                                                            <td className="p-3 text-right font-mono text-sm">
+                                                                {money(item.sales_rate)}
+                                                            </td>
+                                                        )}
                                                         <td className="p-3 text-right font-mono text-sm font-bold">
                                                             {money(item.stock_value)}
                                                         </td>
@@ -517,7 +544,7 @@ export default function StockReportPage() {
                                                     </tr>
                                                     {expandedProduct === item.product_id && (
                                                         <tr>
-                                                            <td colSpan={10} className="p-0 bg-muted/20">
+                                                            <td colSpan={showSalesRate ? 11 : 10} className="p-0 bg-muted/20">
                                                                 <div className="p-4">
                                                                     <h3 className="font-bold text-sm mb-3">Stock Movement History</h3>
                                                                     {movementsLoading ? (
@@ -600,7 +627,7 @@ export default function StockReportPage() {
                                             <td className="p-3 text-right font-mono font-bold text-sm">
                                                 {totalQty.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                                             </td>
-                                            <td colSpan={2} className="p-3 text-right font-mono font-bold text-sm">
+                                            <td colSpan={showSalesRate ? 3 : 2} className="p-3 text-right font-mono font-bold text-sm">
                                                 {money(totalValue)}
                                             </td>
                                             <td colSpan={2}></td>

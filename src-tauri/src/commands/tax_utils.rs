@@ -351,3 +351,70 @@ pub async fn get_slab(pool: &SqlitePool, slab_id: &str) -> Option<GstTaxSlab> {
     .ok()
     .flatten()
 }
+
+/// Resolve whether GST is enabled for a given `voucher_type` within an active transaction.
+/// Checks `voucher_settings` JSON (`enableTax`) first; if unset, falls back to global `gst_enabled`.
+pub async fn is_gst_enabled_for_voucher(
+    tx: &mut Transaction<'_, Sqlite>,
+    voucher_type: &str,
+) -> bool {
+    let per_voucher: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT settings FROM voucher_settings WHERE voucher_type = ?",
+    )
+    .bind(voucher_type)
+    .fetch_optional(&mut **tx)
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(json_str) = per_voucher {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            if let Some(enable_tax) = val.get("enableTax").and_then(|v| v.as_bool()) {
+                return enable_tax;
+            }
+        }
+    }
+
+    sqlx::query_scalar::<_, String>(
+        "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .ok()
+    .flatten()
+    .map(|v| v == "true")
+    .unwrap_or(false)
+}
+
+/// Pool variant of `is_gst_enabled_for_voucher` for read-only contexts (e.g. templates).
+pub async fn is_gst_enabled_for_voucher_pool(
+    pool: &SqlitePool,
+    voucher_type: &str,
+) -> bool {
+    let per_voucher: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT settings FROM voucher_settings WHERE voucher_type = ?",
+    )
+    .bind(voucher_type)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(json_str) = per_voucher {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            if let Some(enable_tax) = val.get("enableTax").and_then(|v| v.as_bool()) {
+                return enable_tax;
+            }
+        }
+    }
+
+    sqlx::query_scalar::<_, String>(
+        "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .map(|v| v == "true")
+    .unwrap_or(false)
+}

@@ -995,6 +995,8 @@ pub struct StockReportPdfItem {
     pub unit_symbol: String,
     pub current_stock: f64,
     pub average_rate: f64,
+    #[serde(default)]
+    pub sales_rate: f64,
     pub stock_value: f64,
     pub last_purchase_date: String,
     pub last_sale_date: String,
@@ -1008,6 +1010,8 @@ pub struct StockReportPdfData {
     pub total_products: usize,
     pub total_qty: f64,
     pub total_value: f64,
+    #[serde(default)]
+    pub show_sales_rate: bool,
     pub items: Vec<StockReportPdfItem>,
 }
 
@@ -1048,15 +1052,22 @@ pub async fn generate_stock_report_pdf(
     y_pos -= 8.0;
 
     // ── Column layout
-    // Columns: Code | Product Name | Group | Unit | Stock | Avg Rate | Value | Last Purch | Last Sale
     // Total printable ≈ 186mm
-    let col_widths = [16.0_f32, 40.0, 22.0, 10.0, 18.0, 22.0, 22.0, 18.0, 18.0];
+    let col_widths: Vec<f32> = if data.show_sales_rate {
+        vec![14.0, 34.0, 18.0, 9.0, 16.0, 20.0, 20.0, 21.0, 17.0, 17.0]
+    } else {
+        vec![16.0, 40.0, 22.0, 10.0, 18.0, 22.0, 22.0, 18.0, 18.0]
+    };
     let mut col_x: Vec<f32> = vec![left_margin];
     for w in &col_widths[..col_widths.len() - 1] {
         col_x.push(col_x.last().unwrap() + w);
     }
 
-    let headers = ["Code", "Product Name", "Group", "Unit", "Stock", "Avg Rate", "Value", "Last Purch", "Last Sale"];
+    let headers: Vec<&str> = if data.show_sales_rate {
+        vec!["Code", "Product Name", "Group", "Unit", "Stock", "Avg Rate", "Sales Rate", "Value", "Last Purch", "Last Sale"]
+    } else {
+        vec!["Code", "Product Name", "Group", "Unit", "Stock", "Avg Rate", "Value", "Last Purch", "Last Sale"]
+    };
 
     macro_rules! draw_headers {
         ($layer:expr, $y:expr) => {
@@ -1109,9 +1120,17 @@ pub async fn generate_stock_report_pdf(
         let rate_str = format!("{}{:.2}", currency_sym, item.average_rate);
         current_layer.use_text(&rate_str, 8.5, Mm(col_x[5] + cell_padding), Mm(y_pos), &font);
 
+        let mut next_col = 6;
+        if data.show_sales_rate {
+            let sales_rate_str = format!("{}{:.2}", currency_sym, item.sales_rate);
+            current_layer.use_text(&sales_rate_str, 8.5, Mm(col_x[next_col] + cell_padding), Mm(y_pos), &font);
+            next_col += 1;
+        }
+
         // Stock Value
         let value_str = format!("{}{:.2}", currency_sym, item.stock_value);
-        current_layer.use_text(&value_str, 8.5, Mm(col_x[6] + cell_padding), Mm(y_pos), &font);
+        current_layer.use_text(&value_str, 8.5, Mm(col_x[next_col] + cell_padding), Mm(y_pos), &font);
+        next_col += 1;
 
         // Last Purchase Date (truncate to DD-MM-YY if long)
         let lp = if item.last_purchase_date.len() > 10 {
@@ -1119,7 +1138,8 @@ pub async fn generate_stock_report_pdf(
         } else {
             item.last_purchase_date.clone()
         };
-        current_layer.use_text(if lp.is_empty() { "-" } else { &lp }, 8.0, Mm(col_x[7] + cell_padding), Mm(y_pos), &font);
+        current_layer.use_text(if lp.is_empty() { "-" } else { &lp }, 8.0, Mm(col_x[next_col] + cell_padding), Mm(y_pos), &font);
+        next_col += 1;
 
         // Last Sale Date
         let ls = if item.last_sale_date.len() > 10 {
@@ -1127,7 +1147,7 @@ pub async fn generate_stock_report_pdf(
         } else {
             item.last_sale_date.clone()
         };
-        current_layer.use_text(if ls.is_empty() { "-" } else { &ls }, 8.0, Mm(col_x[8] + cell_padding), Mm(y_pos), &font);
+        current_layer.use_text(if ls.is_empty() { "-" } else { &ls }, 8.0, Mm(col_x[next_col] + cell_padding), Mm(y_pos), &font);
 
         y_pos -= line_height;
     }
@@ -1146,8 +1166,9 @@ pub async fn generate_stock_report_pdf(
     current_layer.use_text(&total_label, 9.0, Mm(col_x[0] + cell_padding), Mm(y_pos), &font_bold);
     let total_qty_str = format!("{:.2}", data.total_qty);
     current_layer.use_text(&total_qty_str, 9.0, Mm(col_x[4] + cell_padding), Mm(y_pos), &font_bold);
+    let total_val_col = if data.show_sales_rate { 7 } else { 6 };
     let total_val_str = format!("{}{:.2}", currency_sym, data.total_value);
-    current_layer.use_text(&total_val_str, 9.0, Mm(col_x[6] + cell_padding), Mm(y_pos), &font_bold);
+    current_layer.use_text(&total_val_str, 9.0, Mm(col_x[total_val_col] + cell_padding), Mm(y_pos), &font_bold);
 
     // ── Save ─────────────────────────────────────────────────────────────────
     document

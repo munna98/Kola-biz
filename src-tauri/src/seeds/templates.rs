@@ -689,6 +689,92 @@ pub async fn seed_handlebars_templates(
         .execute(pool)
         .await?;
 
+    // ==================== PURCHASE RETURN TEMPLATES ====================
+
+    // Purchase Return A4 (Professional Debit Note)
+    let pr_a4_h = a4_h
+        .replace(">INVOICE<", ">DEBIT NOTE<")
+        .replace("Invoice No:", "Debit Note No:")
+        .replace("Bill To:", "Supplier:");
+    let pr_a4_b = a4_b.clone();
+    let pr_a4_f = a4_f.clone();
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO invoice_templates (
+            id, template_number, name, description, voucher_type, template_format, design_mode,
+            header_html, body_html, footer_html, styles_css,
+            show_gstin, show_item_hsn, is_default
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind("TPL-PR-001")
+    .bind("Professional A4 Debit Note")
+    .bind("Modern professional Debit Note format for purchase returns")
+    .bind("purchase_return")
+    .bind("a4_portrait")
+    .bind("standard")
+    .bind(&pr_a4_h)
+    .bind(&pr_a4_b)
+    .bind(&pr_a4_f)
+    .bind(A4_CSS)
+    .bind(1) // show_gstin
+    .bind(1) // show_item_hsn
+    .bind(1) // default for purchase_return
+    .execute(pool)
+    .await?;
+
+    // Purchase Return GST Debit Note (Tally Style)
+    let pr_gst_h = gst_h
+        .replace("Tax Invoice", "Debit Note")
+        .replace("Invoice No.", "Debit Note No.")
+        .replace("Buyer (Bill to)", "Party (Supplier)")
+        .replace("Consignee (Ship to)", "Supplier (Ship to)");
+    let pr_gst_b = gst_b.clone();
+    let pr_gst_f = gst_f
+        .replace("this invoice", "this debit note")
+        .replace("Computer Generated Invoice", "Computer Generated Debit Note");
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO invoice_templates (
+            id, template_number, name, description, voucher_type, template_format, design_mode,
+            header_html, body_html, footer_html, styles_css,
+            show_gstin, show_item_hsn, is_default
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind("TPL-PR-GST-001")
+    .bind("GST Debit Note (Tally Style)")
+    .bind("Tally-compatible Debit Note for purchase returns with HSN/SAC and CGST/SGST/IGST breakup")
+    .bind("purchase_return")
+    .bind("a4_portrait")
+    .bind("standard")
+    .bind(&pr_gst_h)
+    .bind(&pr_gst_b)
+    .bind(&pr_gst_f)
+    .bind(GST_TAX_INVOICE_CSS)
+    .bind(1) // show_gstin
+    .bind(1) // show_item_hsn
+    .bind(0) // not default (user can set as default in Invoice Settings)
+    .execute(pool)
+    .await?;
+
+    // Update Purchase Return templates on start (if design_mode != 'designer')
+    sqlx::query("UPDATE invoice_templates SET header_html = ?, body_html = ?, footer_html = ?, styles_css = ?, layout_config = NULL WHERE template_number = 'TPL-PR-001' AND design_mode != 'designer'")
+        .bind(&pr_a4_h)
+        .bind(&pr_a4_b)
+        .bind(&pr_a4_f)
+        .bind(A4_CSS)
+        .execute(pool)
+        .await?;
+
+    sqlx::query("UPDATE invoice_templates SET header_html = ?, body_html = ?, footer_html = ?, styles_css = ?, layout_config = NULL WHERE template_number = 'TPL-PR-GST-001' AND design_mode != 'designer'")
+        .bind(&pr_gst_h)
+        .bind(&pr_gst_b)
+        .bind(&pr_gst_f)
+        .bind(GST_TAX_INVOICE_CSS)
+        .execute(pool)
+        .await?;
+
     // ==================== RECEIPT TEMPLATES ====================
 
     // Receipt Thermal

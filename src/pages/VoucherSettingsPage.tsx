@@ -38,6 +38,7 @@ interface VoucherSettings {
     skipToNextRowAfterQty?: boolean; // Skip to next row on enter after quantity
     skipToNextRowAfterProduct?: boolean; // After product selected, set qty=1 and jump to next row
     incrementQtyOnDuplicate?: boolean; // If same product is entered again, add 1 to existing row qty
+    enableTax?: boolean; // Enable GST/tax for this voucher type (overrides global gst_enabled)
     taxInclusive?: boolean; // Treat item rates as inclusive of GST
     allowTotalInput?: boolean; // Allow entering total per row; rate is reverse-calculated
     updateRatesOnPurchase?: boolean; // Update product sales_rate & mrp at master level when saving purchase invoice
@@ -112,6 +113,7 @@ export default function VoucherSettingsPage() {
     const [skipToNextRowAfterQty, setSkipToNextRowAfterQty] = useState(false);
     const [skipToNextRowAfterProduct, setSkipToNextRowAfterProduct] = useState(false);
     const [incrementQtyOnDuplicate, setIncrementQtyOnDuplicate] = useState(false);
+    const [enableTax, setEnableTax] = useState(false);
     const [taxInclusive, setTaxInclusive] = useState(false);
     const [updateRatesOnPurchase, setUpdateRatesOnPurchase] = useState(false);
     const [updatePurchaseRate, setUpdatePurchaseRate] = useState(true);
@@ -168,11 +170,13 @@ export default function VoucherSettingsPage() {
     const loadSettings = async (voucherType: string) => {
         setLoading(true);
         try {
-            const [savedSettings, globalBarcodeVal] = await Promise.all([
+            const [savedSettings, globalBarcodeVal, globalGstVal] = await Promise.all([
                 invoke<VoucherSettings | null>('get_voucher_settings', { voucherType }),
                 invoke<string | null>('get_app_setting', { key: 'enable_barcode_printing' }).catch(() => null),
+                invoke<string | null>('get_app_setting', { key: 'gst_enabled' }).catch(() => null),
             ]);
             const isGlobalBarcodeEnabled = globalBarcodeVal === 'true';
+            const isGlobalGstEnabled = globalGstVal === 'true';
 
             let initialColumns: ColumnSettings[] = [];
 
@@ -189,6 +193,7 @@ export default function VoucherSettingsPage() {
                 setSkipToNextRowAfterQty(savedSettings.skipToNextRowAfterQty || false);
                 setSkipToNextRowAfterProduct(savedSettings.skipToNextRowAfterProduct || false);
                 setIncrementQtyOnDuplicate(savedSettings.incrementQtyOnDuplicate || false);
+                setEnableTax(savedSettings.enableTax !== undefined ? savedSettings.enableTax : isGlobalGstEnabled);
                 setTaxInclusive(savedSettings.taxInclusive || false);
                 setUpdateRatesOnPurchase(savedSettings.updateRatesOnPurchase || false);
                 setUpdatePurchaseRate(savedSettings.updatePurchaseRate !== false);
@@ -246,6 +251,7 @@ export default function VoucherSettingsPage() {
                 setSkipToNextRowAfterQty(false);
                 setSkipToNextRowAfterProduct(false);
                 setIncrementQtyOnDuplicate(false);
+                setEnableTax(isGlobalGstEnabled);
                 setTaxInclusive(false);
                 setUpdateRatesOnPurchase(false);
                 setUpdatePurchaseRate(true);
@@ -293,6 +299,7 @@ export default function VoucherSettingsPage() {
                 skipToNextRowAfterQty: skipToNextRowAfterQty,
                 skipToNextRowAfterProduct: skipToNextRowAfterProduct,
                 incrementQtyOnDuplicate: incrementQtyOnDuplicate,
+                enableTax: enableTax,
                 taxInclusive: taxInclusive,
                 updateRatesOnPurchase: updateRatesOnPurchase,
                 updatePurchaseRate: updatePurchaseRate,
@@ -711,6 +718,27 @@ export default function VoucherSettingsPage() {
                                 </p>
                             </div>
                         </div>
+
+                        {['sales_invoice', 'sales_quotation', 'delivery_note', 'purchase_invoice', 'sales_return', 'purchase_return'].includes(selectedVoucher) && (
+                            <div className="flex items-center gap-4 mb-6">
+                                <Checkbox
+                                    id="enable-tax"
+                                    checked={enableTax}
+                                    onCheckedChange={(checked) => setEnableTax(checked as boolean)}
+                                />
+                                <div className="grid gap-1.5 leading-none">
+                                    <label
+                                        htmlFor="enable-tax"
+                                        className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
+                                    >
+                                        Enable Tax (GST)
+                                    </label>
+                                    <p className="text-sm text-muted-foreground">
+                                        Enable GST calculation and tax columns for this voucher type, even if global GST is disabled (e.g. for Purchase Invoices on an unregistered company).
+                                    </p>
+                                </div>
+                            </div>
+                        )}
 
                         <div className="flex items-center gap-4 mb-6">
                             <Checkbox

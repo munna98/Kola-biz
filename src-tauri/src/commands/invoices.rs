@@ -812,16 +812,12 @@ pub async fn create_purchase_invoice(
     );
     let tax_inclusive = invoice.tax_inclusive.unwrap_or(false);
     let gst_disabled_by_voucher = invoice.gst_disabled.unwrap_or(false);
-    let gst_enabled_globally: bool = sqlx::query_scalar::<_, String>(
-        "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
+    let gst_enabled_for_voucher = crate::commands::tax_utils::is_gst_enabled_for_voucher(
+        &mut tx,
+        "purchase_invoice",
     )
-    .fetch_optional(&mut *tx)
-    .await
-    .ok()
-    .flatten()
-    .map(|v| v == "true")
-    .unwrap_or(false);
-    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_globally;
+    .await;
+    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_for_voucher;
 
     let mut prepared_lines = Vec::new();
 
@@ -1235,16 +1231,12 @@ pub async fn update_purchase_invoice(
     );
     let tax_inclusive = invoice.tax_inclusive.unwrap_or(false);
     let gst_disabled_by_voucher = invoice.gst_disabled.unwrap_or(false);
-    let gst_enabled_globally: bool = sqlx::query_scalar::<_, String>(
-        "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
+    let gst_enabled_for_voucher = crate::commands::tax_utils::is_gst_enabled_for_voucher(
+        &mut tx,
+        "purchase_invoice",
     )
-    .fetch_optional(&mut *tx)
-    .await
-    .ok()
-    .flatten()
-    .map(|v| v == "true")
-    .unwrap_or(false);
-    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_globally;
+    .await;
+    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_for_voucher;
 
     let mut prepared_lines = Vec::new();
 
@@ -2110,16 +2102,12 @@ pub async fn create_sales_invoice(
     );
     let tax_inclusive = invoice.tax_inclusive.unwrap_or(false);
     let gst_disabled_by_voucher = invoice.gst_disabled.unwrap_or(false);
-    let gst_enabled_globally: bool = sqlx::query_scalar::<_, String>(
-        "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
+    let gst_enabled_for_voucher = crate::commands::tax_utils::is_gst_enabled_for_voucher(
+        &mut tx,
+        "sales_invoice",
     )
-    .fetch_optional(&mut *tx)
-    .await
-    .ok()
-    .flatten()
-    .map(|v| v == "true")
-    .unwrap_or(false);
-    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_globally;
+    .await;
+    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_for_voucher;
 
     let exchange_rate = invoice.exchange_rate.unwrap_or(1.0).max(0.0001);
     let is_foreign_currency = invoice.currency_id.is_some() && exchange_rate != 1.0;
@@ -2578,16 +2566,12 @@ pub async fn update_sales_invoice(
     );
     let tax_inclusive = invoice.tax_inclusive.unwrap_or(false);
     let gst_disabled_by_voucher = invoice.gst_disabled.unwrap_or(false);
-    let gst_enabled_globally: bool = sqlx::query_scalar::<_, String>(
-        "SELECT setting_value FROM app_settings WHERE setting_key = 'gst_enabled'",
+    let gst_enabled_for_voucher = crate::commands::tax_utils::is_gst_enabled_for_voucher(
+        &mut tx,
+        "sales_invoice",
     )
-    .fetch_optional(&mut *tx)
-    .await
-    .ok()
-    .flatten()
-    .map(|v| v == "true")
-    .unwrap_or(false);
-    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_globally;
+    .await;
+    let gst_disabled = gst_disabled_by_voucher || !gst_enabled_for_voucher;
 
     let mut prepared_lines = Vec::new();
     for item in &invoice.items {
