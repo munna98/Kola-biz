@@ -19,6 +19,46 @@ pub struct ActiveCloudConfig {
 
 static ACTIVE_CLOUD_CONFIG: OnceLock<RwLock<Option<ActiveCloudConfig>>> = OnceLock::new();
 static SYNC_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static REMOTE_STATE_CACHE: OnceLock<RwLock<HashMap<String, CachedRemoteState>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Default)]
+struct CachedRemoteState {
+    sync_log_ensured: bool,
+    indexes_ensured: bool,
+    remote_schema: Option<HashMap<String, Vec<String>>>,
+}
+
+fn get_cached_remote_state(key: &str) -> CachedRemoteState {
+    if key.is_empty() {
+        return CachedRemoteState::default();
+    }
+    let cache = REMOTE_STATE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    cache
+        .read()
+        .ok()
+        .and_then(|g| g.get(key).cloned())
+        .unwrap_or_default()
+}
+
+fn update_cached_remote_state<F: FnOnce(&mut CachedRemoteState)>(key: &str, f: F) {
+    if key.is_empty() {
+        return;
+    }
+    let cache = REMOTE_STATE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut g) = cache.write() {
+        let entry = g.entry(key.to_string()).or_default();
+        f(entry);
+    }
+}
+
+/// Invalidate cached remote schema/state for a given cloud URL (e.g. after schema reset).
+#[allow(dead_code)]
+pub fn invalidate_remote_cache(url: &str) {
+    let cache = REMOTE_STATE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut g) = cache.write() {
+        g.remove(url.trim());
+    }
+}
 
 fn sync_mutex() -> &'static tokio::sync::Mutex<()> {
     SYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -486,6 +526,154 @@ fn quote_sql_list(items: &[String]) -> String {
         .join(", ")
 }
 
+/// Format PK values for `IN (...)` without wrapping the column in `CAST(... AS TEXT)`,
+/// allowing SQLite/Turso to use the PRIMARY KEY index directly for both TEXT and INTEGER PKs.
+fn quote_sql_list_pk(items: &[String]) -> String {
+    let mut parts = Vec::with_capacity(items.len());
+    for s in items {
+        let escaped = format!("'{}'", s.replace('\'', "''"));
+        if let Ok(n) = s.parse::<i64>() {
+            parts.push(n.to_string());
+        }
+        parts.push(escaped);
+    }
+    parts.join(", ")
+}
+
+/// Fetch local table -> column list in a single query.
+async fn fetch_local_schema(
+    local_conn: &mut sqlx::SqliteConnection,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut local_schema: HashMap<String, Vec<String>> = HashMap::new();
+    let local_schema_rows = sqlx::query(
+        "SELECT m.name as tname, p.name as cname
+         FROM sqlite_master m
+         JOIN pragma_table_info(m.name) p
+         WHERE m.type = 'table'
+         ORDER BY m.name, p.cid",
+    )
+    .fetch_all(&mut *local_conn)
+    .await
+    .map_err(|e| format!("Failed to inspect local SQLite schema: {}", e))?;
+    for r in local_schema_rows {
+        let t: String = r.get("tname");
+        let c: String = r.get("cname");
+        local_schema.entry(t).or_default().push(c);
+    }
+    Ok(local_schema)
+}
+
+/// Fast local-only check (0 Turso reads) to see if any provisional `TMP-` rows or
+/// recently modified rows exist since `last_sync`.
+async fn has_local_dirty_rows(
+    local_conn: &mut sqlx::SqliteConnection,
+    local_schema: &HashMap<String, Vec<String>>,
+    last_sync: &str,
+) -> bool {
+    let mut checks: Vec<String> = Vec::new();
+    if local_schema.contains_key("vouchers") {
+        checks.push("SELECT 1 FROM vouchers WHERE voucher_no LIKE 'TMP-%'".to_string());
+    }
+    if local_schema.contains_key("custom_orders") {
+        checks.push("SELECT 1 FROM custom_orders WHERE order_no LIKE 'TMP-%'".to_string());
+    }
+    if local_schema.contains_key("service_orders") {
+        checks.push("SELECT 1 FROM service_orders WHERE order_no LIKE 'TMP-%'".to_string());
+    }
+
+    for table in SYNC_TABLES {
+        if *table == "voucher_sequences" || *table == "countries" || *table == "currencies" {
+            continue;
+        }
+        let Some(cols) = local_schema.get(*table) else {
+            continue;
+        };
+        if cols.iter().any(|c| c == "updated_at") {
+            checks.push(format!(
+                "SELECT 1 FROM {} WHERE updated_at >= datetime('{}', '-120 seconds')",
+                table, last_sync
+            ));
+        } else if cols.iter().any(|c| c == "created_at") {
+            checks.push(format!(
+                "SELECT 1 FROM {} WHERE created_at >= datetime('{}', '-120 seconds')",
+                table, last_sync
+            ));
+        } else if cols.iter().any(|c| c == "changed_at") {
+            checks.push(format!(
+                "SELECT 1 FROM {} WHERE changed_at >= datetime('{}', '-120 seconds')",
+                table, last_sync
+            ));
+        }
+    }
+
+    if checks.is_empty() {
+        return true;
+    }
+
+    let sql = format!("SELECT EXISTS({})", checks.join(" UNION ALL "));
+    sqlx::query_scalar::<_, i64>(&sql)
+        .fetch_one(&mut *local_conn)
+        .await
+        .map(|v| v != 0)
+        .unwrap_or(true)
+}
+
+/// Ensure indexes exist on Turso for timestamp, foreign-key, and number-lookup columns
+/// so incremental pulls and collision checks avoid full-table scans.
+async fn ensure_remote_indexes(
+    conn: &libsql::Connection,
+    remote_schema: &HashMap<String, Vec<String>>,
+) {
+    let mut stmts: Vec<String> = Vec::new();
+
+    for table in SYNC_TABLES {
+        let Some(cols) = remote_schema.get(*table) else {
+            continue;
+        };
+        for ts_col in ["updated_at", "created_at", "changed_at"] {
+            if cols.iter().any(|c| c == ts_col) {
+                stmts.push(format!(
+                    "CREATE INDEX IF NOT EXISTS idx_{}_{} ON {}({})",
+                    table, ts_col, table, ts_col
+                ));
+            }
+        }
+    }
+
+    let extra_indexes: &[(&str, &str)] = &[
+        ("vouchers", "voucher_no"),
+        ("voucher_items", "voucher_id"),
+        ("journal_entries", "voucher_id"),
+        ("stock_movements", "voucher_id"),
+        ("payment_allocations", "payment_voucher_id"),
+        ("payment_allocations", "invoice_voucher_id"),
+        ("custom_orders", "order_no"),
+        ("custom_order_materials", "order_id"),
+        ("custom_order_purchases", "order_id"),
+        ("custom_order_services", "order_id"),
+        ("service_orders", "order_no"),
+        ("service_order_parts", "order_id"),
+        ("service_order_labour", "order_id"),
+        ("service_order_status_log", "order_id"),
+        ("product_unit_conversions", "product_id"),
+    ];
+
+    for (table, col) in extra_indexes {
+        if let Some(cols) = remote_schema.get(*table) {
+            if cols.iter().any(|c| c == col) {
+                stmts.push(format!(
+                    "CREATE INDEX IF NOT EXISTS idx_{}_{} ON {}({})",
+                    table, col, table, col
+                ));
+            }
+        }
+    }
+
+    for sql in stmts {
+        let _ = conn.execute(&sql, ()).await;
+    }
+}
+
 async fn cleanup_local_duplicate_child_records(conn: &mut sqlx::SqliteConnection) {
     let _ = sqlx::query("DELETE FROM voucher_items WHERE voucher_id NOT IN (SELECT id FROM vouchers)").execute(&mut *conn).await;
     let _ = sqlx::query("DELETE FROM stock_movements WHERE voucher_id NOT IN (SELECT id FROM vouchers)").execute(&mut *conn).await;
@@ -524,6 +712,7 @@ async fn cleanup_local_duplicate_child_records(conn: &mut sqlx::SqliteConnection
     ).execute(&mut *conn).await;
 }
 
+#[allow(dead_code)]
 async fn cleanup_remote_duplicate_child_records(conn: &libsql::Connection) {
     let cleanups = [
         "DELETE FROM voucher_items WHERE voucher_id NOT IN (SELECT id FROM vouchers)",
@@ -1515,6 +1704,36 @@ pub async fn bootstrap_cloud_schema(url: &str, token: &str) -> Result<String, St
             .map_err(|e| format!("Failed to create table: {}", e))?;
     }
 
+    // Create indexes on timestamp, FK, and lookup columns so incremental syncs avoid full-table scans
+    let index_statements = [
+        "CREATE INDEX IF NOT EXISTS idx_vouchers_updated_at ON vouchers(updated_at)",
+        "CREATE INDEX IF NOT EXISTS idx_vouchers_voucher_no ON vouchers(voucher_no)",
+        "CREATE INDEX IF NOT EXISTS idx_voucher_items_voucher_id ON voucher_items(voucher_id)",
+        "CREATE INDEX IF NOT EXISTS idx_journal_entries_voucher_id ON journal_entries(voucher_id)",
+        "CREATE INDEX IF NOT EXISTS idx_stock_movements_voucher_id ON stock_movements(voucher_id)",
+        "CREATE INDEX IF NOT EXISTS idx_payment_allocations_payment_voucher_id ON payment_allocations(payment_voucher_id)",
+        "CREATE INDEX IF NOT EXISTS idx_payment_allocations_invoice_voucher_id ON payment_allocations(invoice_voucher_id)",
+        "CREATE INDEX IF NOT EXISTS idx_custom_orders_updated_at ON custom_orders(updated_at)",
+        "CREATE INDEX IF NOT EXISTS idx_custom_orders_order_no ON custom_orders(order_no)",
+        "CREATE INDEX IF NOT EXISTS idx_custom_order_materials_order_id ON custom_order_materials(order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_custom_order_purchases_order_id ON custom_order_purchases(order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_custom_order_services_order_id ON custom_order_services(order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_service_orders_updated_at ON service_orders(updated_at)",
+        "CREATE INDEX IF NOT EXISTS idx_service_orders_order_no ON service_orders(order_no)",
+        "CREATE INDEX IF NOT EXISTS idx_service_order_parts_order_id ON service_order_parts(order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_service_order_labour_order_id ON service_order_labour(order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_service_order_status_log_order_id ON service_order_status_log(order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_products_updated_at ON products(updated_at)",
+        "CREATE INDEX IF NOT EXISTS idx_product_unit_conversions_product_id ON product_unit_conversions(product_id)",
+        "CREATE INDEX IF NOT EXISTS idx_customers_updated_at ON customers(updated_at)",
+        "CREATE INDEX IF NOT EXISTS idx_suppliers_updated_at ON suppliers(updated_at)",
+        "CREATE INDEX IF NOT EXISTS idx_chart_of_accounts_updated_at ON chart_of_accounts(updated_at)",
+    ];
+    for idx_sql in index_statements {
+        let _ = conn.execute(idx_sql, ()).await;
+    }
+    invalidate_remote_cache(clean_url);
+
     Ok("Cloud schema bootstrapped successfully!".to_string())
 }
 
@@ -1953,6 +2172,28 @@ pub async fn sync_company_with_cursor(
     last_remote_seq: i64,
     pull_only: bool,
 ) -> Result<SyncReport, String> {
+    sync_company_with_options(
+        pool,
+        url,
+        token,
+        last_synced_at,
+        last_remote_seq,
+        pull_only,
+        true,
+    )
+    .await
+}
+
+/// Synchronization with explicit control over whether to run full `COUNT(*)` reconciliation.
+pub async fn sync_company_with_options(
+    pool: &SqlitePool,
+    url: &str,
+    token: &str,
+    last_synced_at: Option<&str>,
+    last_remote_seq: i64,
+    pull_only: bool,
+    reconcile_counts: bool,
+) -> Result<SyncReport, String> {
     let clean_url = url.trim();
     let clean_token = token.trim();
 
@@ -1986,9 +2227,11 @@ pub async fn sync_company_with_cursor(
     let result = sync_company_with_conn(
         &mut *local_conn,
         &conn,
+        clean_url,
         last_synced_at,
         last_remote_seq,
         pull_only,
+        reconcile_counts,
     )
     .await;
 
@@ -2004,9 +2247,11 @@ pub async fn sync_company_with_cursor(
 async fn sync_company_with_conn(
     local_conn: &mut sqlx::SqliteConnection,
     conn: &libsql::Connection,
+    cache_key: &str,
     last_synced_at: Option<&str>,
     last_remote_seq: i64,
     pull_only: bool,
+    reconcile_counts: bool,
 ) -> Result<SyncReport, String> {
     let mut pushed_count = 0usize;
     let mut pulled_count = 0usize;
@@ -2026,30 +2271,75 @@ async fn sync_company_with_conn(
         .await
         .unwrap_or_else(|_| chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string());
 
-    // Ensure remote changelog exists
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS _cloud_sync_log (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            table_name TEXT NOT NULL,
-            row_pk TEXT NOT NULL
-        )",
-        (),
-    )
-    .await
-    .map_err(|e| format!("Failed to ensure remote _cloud_sync_log: {}", e))?;
+    let mut cached_state = get_cached_remote_state(cache_key);
+
+    // Ensure remote changelog exists (only once per session unless missing)
+    if !cached_state.sync_log_ensured {
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS _cloud_sync_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                table_name TEXT NOT NULL,
+                row_pk TEXT NOT NULL
+            )",
+            (),
+        )
+        .await
+        .map_err(|e| format!("Failed to ensure remote _cloud_sync_log: {}", e))?;
+        update_cached_remote_state(cache_key, |s| s.sync_log_ensured = true);
+        cached_state.sync_log_ensured = true;
+    }
 
     // Capture remote seq cursor BEFORE pushing so concurrent pushes from other PCs are never skipped
     let remote_max_seq: i64 = {
-        let mut rows = conn
+        let query_res = conn
             .query("SELECT COALESCE(MAX(seq), 0) FROM _cloud_sync_log", ())
-            .await
-            .map_err(|e| format!("Failed to read remote sync seq: {}", e))?;
+            .await;
+        let mut rows = match query_res {
+            Ok(r) => r,
+            Err(_) => {
+                // Table may have been dropped; re-create and retry once
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS _cloud_sync_log (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        table_name TEXT NOT NULL,
+                        row_pk TEXT NOT NULL
+                    )",
+                    (),
+                )
+                .await
+                .map_err(|e| format!("Failed to ensure remote _cloud_sync_log: {}", e))?;
+                conn.query("SELECT COALESCE(MAX(seq), 0) FROM _cloud_sync_log", ())
+                    .await
+                    .map_err(|e| format!("Failed to read remote sync seq: {}", e))?
+            }
+        };
         match rows.next().await {
             Ok(Some(r)) => val_to_i64(r.get_value(0)),
             Ok(None) => 0,
             Err(e) => return Err(format!("Failed to fetch remote sync seq: {}", e)),
         }
     };
+
+    // Fast idle short-circuit: if remote changelog hasn't advanced and local has no dirty rows,
+    // return immediately after just 1 Turso row read (`MAX(seq)`).
+    let mut preloaded_local_schema: Option<HashMap<String, Vec<String>>> = None;
+    if !pull_only && !reconcile_counts && last_remote_seq > 0 && remote_max_seq <= last_remote_seq {
+        if let Some(ref last_sync) = safe_last_sync {
+            let l_schema = fetch_local_schema(&mut *local_conn).await?;
+            if !has_local_dirty_rows(&mut *local_conn, &l_schema, last_sync).await {
+                let now_str = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                return Ok(SyncReport {
+                    success: true,
+                    pushed_count: 0,
+                    pulled_count: 0,
+                    message: "Up to date (no local or remote changes).".to_string(),
+                    timestamp: now_str,
+                    remote_seq: remote_max_seq,
+                });
+            }
+            preloaded_local_schema = Some(l_schema);
+        }
+    }
 
     // Fetch changed row PKs recorded by other PCs since `last_remote_seq`
     let mut changelog_pks: HashMap<String, HashSet<String>> = HashMap::new();
@@ -2104,52 +2394,86 @@ async fn sync_company_with_conn(
         }
     }
 
-    // Deduplicate and purge orphan child records on local and remote before syncing
+    // Deduplicate and purge orphan child records locally before syncing.
+    // (Remote cleanup is omitted from the regular sync loop to avoid full-table scans on Turso.)
     cleanup_local_duplicate_child_records(&mut *local_conn).await;
-    cleanup_remote_duplicate_child_records(conn).await;
 
-    // 3. Batch-fetch local and remote schemas in ONE query each (instead of 80+ PRAGMA calls)
-    let mut local_schema: HashMap<String, Vec<String>> = HashMap::new();
-    let local_schema_rows = sqlx::query(
-        "SELECT m.name as tname, p.name as cname
-         FROM sqlite_master m
-         JOIN pragma_table_info(m.name) p
-         WHERE m.type = 'table'
-         ORDER BY m.name, p.cid",
-    )
-    .fetch_all(&mut *local_conn)
-    .await
-    .map_err(|e| format!("Failed to inspect local SQLite schema: {}", e))?;
-    for r in local_schema_rows {
-        let t: String = r.get("tname");
-        let c: String = r.get("cname");
-        local_schema.entry(t).or_default().push(c);
-    }
+    // 3. Batch-fetch local schema in ONE query, and use cached remote schema when available
+    let local_schema: HashMap<String, Vec<String>> = match preloaded_local_schema {
+        Some(s) => s,
+        None => fetch_local_schema(&mut *local_conn).await?,
+    };
 
-    let mut remote_schema: HashMap<String, Vec<String>> = HashMap::new();
-    let mut rem_schema_rows = conn
-        .query(
-            "SELECT m.name, p.name
-             FROM sqlite_master m
-             JOIN pragma_table_info(m.name) p
-             WHERE m.type = 'table'
-             ORDER BY m.name, p.cid",
-            (),
-        )
-        .await
-        .map_err(|e| format!("Failed to inspect remote Turso schema: {}", e))?;
-    loop {
-        match rem_schema_rows.next().await {
-            Ok(Some(r)) => {
-                let t = val_to_string(r.get_value(0));
-                let c = val_to_string(r.get_value(1));
-                if !t.is_empty() && !c.is_empty() {
-                    remote_schema.entry(t).or_default().push(c);
+    let remote_schema: HashMap<String, Vec<String>> =
+        if !reconcile_counts && !pull_only {
+            if let Some(cached) = cached_state.remote_schema.take() {
+                cached
+            } else {
+                let mut fetched: HashMap<String, Vec<String>> = HashMap::new();
+                let mut rem_schema_rows = conn
+                    .query(
+                        "SELECT m.name, p.name
+                         FROM sqlite_master m
+                         JOIN pragma_table_info(m.name) p
+                         WHERE m.type = 'table'
+                         ORDER BY m.name, p.cid",
+                        (),
+                    )
+                    .await
+                    .map_err(|e| format!("Failed to inspect remote Turso schema: {}", e))?;
+                loop {
+                    match rem_schema_rows.next().await {
+                        Ok(Some(r)) => {
+                            let t = val_to_string(r.get_value(0));
+                            let c = val_to_string(r.get_value(1));
+                            if !t.is_empty() && !c.is_empty() {
+                                fetched.entry(t).or_default().push(c);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => return Err(format!("Stream error inspecting remote Turso schema: {}", e)),
+                    }
+                }
+                update_cached_remote_state(cache_key, |s| {
+                    s.remote_schema = Some(fetched.clone());
+                });
+                fetched
+            }
+        } else {
+            let mut fetched: HashMap<String, Vec<String>> = HashMap::new();
+            let mut rem_schema_rows = conn
+                .query(
+                    "SELECT m.name, p.name
+                     FROM sqlite_master m
+                     JOIN pragma_table_info(m.name) p
+                     WHERE m.type = 'table'
+                     ORDER BY m.name, p.cid",
+                    (),
+                )
+                .await
+                .map_err(|e| format!("Failed to inspect remote Turso schema: {}", e))?;
+            loop {
+                match rem_schema_rows.next().await {
+                    Ok(Some(r)) => {
+                        let t = val_to_string(r.get_value(0));
+                        let c = val_to_string(r.get_value(1));
+                        if !t.is_empty() && !c.is_empty() {
+                            fetched.entry(t).or_default().push(c);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(format!("Stream error inspecting remote Turso schema: {}", e)),
                 }
             }
-            Ok(None) => break,
-            Err(e) => return Err(format!("Stream error inspecting remote Turso schema: {}", e)),
-        }
+            update_cached_remote_state(cache_key, |s| {
+                s.remote_schema = Some(fetched.clone());
+            });
+            fetched
+        };
+
+    if !cached_state.indexes_ensured {
+        ensure_remote_indexes(conn, &remote_schema).await;
+        update_cached_remote_state(cache_key, |s| s.indexes_ensured = true);
     }
 
     // In initial cloud join (`pull_only`), safely clear local fresh-install random-UUID seed rows
@@ -2215,7 +2539,7 @@ async fn sync_company_with_conn(
 
     let mut local_counts: HashMap<String, i64> = HashMap::new();
     let mut remote_counts: HashMap<String, i64> = HashMap::new();
-    if !pull_only && !count_tables.is_empty() {
+    if reconcile_counts && !pull_only && !count_tables.is_empty() {
         let count_union = count_tables
             .iter()
             .map(|t| format!("SELECT '{}' as tname, COUNT(*) as cnt FROM {}", t, t))
@@ -2720,46 +3044,58 @@ async fn sync_company_with_conn(
             continue;
         }
 
-        let pull_sql = if let Some(ref last_sync) = safe_last_sync {
-            if pull_pks_needed.len() > 200 {
-                format!("SELECT {} FROM {}", col_names.join(", "), table)
-            } else {
-                let mut conds: Vec<String> = Vec::new();
-                if has_updated_at {
-                    conds.push(format!("updated_at >= datetime('{}', '-120 seconds')", last_sync));
-                } else if has_created_at {
-                    conds.push(format!("created_at >= datetime('{}', '-120 seconds')", last_sync));
-                } else if has_changed_at {
-                    conds.push(format!("changed_at >= datetime('{}', '-120 seconds')", last_sync));
-                }
-                if is_child_table && !pulled_parent_ids.is_empty() {
-                    if *table == "payment_allocations" {
-                        conds.push(format!("(payment_voucher_id IN ({0}) OR invoice_voucher_id IN ({0}))", quote_sql_list(pulled_parent_ids)));
-                    } else if is_custom_order_child || is_service_order_child {
-                        conds.push(format!("order_id IN ({})", quote_sql_list(pulled_parent_ids)));
-                    } else if is_product_child {
-                        conds.push(format!("product_id IN ({})", quote_sql_list(pulled_parent_ids)));
-                    } else {
-                        conds.push(format!("voucher_id IN ({})", quote_sql_list(pulled_parent_ids)));
-                    }
-                }
-                if !pull_pks_needed.is_empty() && has_pk_col {
-                    conds.push(format!(
-                        "CAST({} AS TEXT) IN ({})",
-                        pk_col,
-                        quote_sql_list(&pull_pks_needed)
-                    ));
-                }
-
-                if conds.is_empty() {
+            let use_timestamp_fallback = pull_only || last_remote_seq == 0 || changelog_pruned || !has_pk_col;
+            let pull_sql = if let Some(ref last_sync) = safe_last_sync {
+                if pull_pks_needed.len() > 200 {
                     format!("SELECT {} FROM {}", col_names.join(", "), table)
                 } else {
-                    format!("SELECT {} FROM {} WHERE {}", col_names.join(", "), table, conds.join(" OR "))
+                    let mut conds: Vec<String> = Vec::new();
+                    if use_timestamp_fallback {
+                        if has_updated_at {
+                            conds.push(format!("updated_at >= datetime('{}', '-120 seconds')", last_sync));
+                        } else if has_created_at {
+                            conds.push(format!("created_at >= datetime('{}', '-120 seconds')", last_sync));
+                        } else if has_changed_at {
+                            conds.push(format!("changed_at >= datetime('{}', '-120 seconds')", last_sync));
+                        }
+                    }
+                    if is_child_table && !pulled_parent_ids.is_empty() {
+                        if *table == "payment_allocations" {
+                            conds.push(format!("(payment_voucher_id IN ({0}) OR invoice_voucher_id IN ({0}))", quote_sql_list(pulled_parent_ids)));
+                        } else if is_custom_order_child || is_service_order_child {
+                            conds.push(format!("order_id IN ({})", quote_sql_list(pulled_parent_ids)));
+                        } else if is_product_child {
+                            conds.push(format!("product_id IN ({})", quote_sql_list(pulled_parent_ids)));
+                        } else {
+                            conds.push(format!("voucher_id IN ({})", quote_sql_list(pulled_parent_ids)));
+                        }
+                    }
+                    if !pull_pks_needed.is_empty() && has_pk_col {
+                        conds.push(format!(
+                            "{} IN ({})",
+                            pk_col,
+                            quote_sql_list_pk(&pull_pks_needed)
+                        ));
+                    }
+
+                    if conds.is_empty() {
+                        if use_timestamp_fallback {
+                            format!("SELECT {} FROM {}", col_names.join(", "), table)
+                        } else {
+                            // Nothing to pull (e.g. count mismatch was local-only extras)
+                            String::new()
+                        }
+                    } else {
+                        format!("SELECT {} FROM {} WHERE {}", col_names.join(", "), table, conds.join(" OR "))
+                    }
                 }
-            }
-        } else {
-            format!("SELECT {} FROM {}", col_names.join(", "), table)
-        };
+            } else {
+                format!("SELECT {} FROM {}", col_names.join(", "), table)
+            };
+
+        if pull_sql.is_empty() {
+            continue;
+        }
 
         let mut pulled_child_pks: HashSet<String> = HashSet::new();
         let mut touched_child_parent_ids: HashSet<String> = HashSet::new();
@@ -3096,6 +3432,7 @@ async fn sync_company_with_conn(
 pub fn start_background_sync(registry: Arc<DbRegistry>, interval_secs: u64) {
     tauri::async_runtime::spawn(async move {
         let interval = Duration::from_secs(interval_secs);
+        let mut poll_count: u64 = 0;
         loop {
             sleep(interval).await;
 
@@ -3105,13 +3442,18 @@ pub fn start_background_sync(registry: Arc<DbRegistry>, interval_secs: u64) {
                         if let (Some(url), Some(token)) = (&company.cloud_url, &company.cloud_token) {
                             if !url.trim().is_empty() && !token.trim().is_empty() {
                                 if let Ok(pool) = registry.active_pool().await {
-                                    match sync_company_with_cursor(
+                                    // Run full COUNT(*) reconciliation only on first poll after startup
+                                    // and periodically every 30 polls (e.g. ~30 mins at 60s interval).
+                                    let reconcile_counts = poll_count == 0 || poll_count % 30 == 0;
+                                    poll_count = poll_count.wrapping_add(1);
+                                    match sync_company_with_options(
                                         &pool,
                                         url,
                                         token,
                                         company.last_synced_at.as_deref(),
                                         company.last_remote_seq,
                                         false,
+                                        reconcile_counts,
                                     )
                                     .await
                                     {
@@ -3451,6 +3793,50 @@ mod tests {
         assert!(
             !local_row_matches_remote("chart_of_accounts", &cols, "id", "acc-missing", &same_vals, &mut *conn).await,
             "Missing local row must not match"
+        );
+
+        drop(conn);
+        pool.close().await;
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_quote_sql_list_pk_and_has_local_dirty_rows() {
+        let pks = vec!["abc-1".to_string(), "42".to_string()];
+        assert_eq!(quote_sql_list_pk(&pks), "'abc-1', 42, '42'");
+
+        let db_path = std::env::temp_dir().join(format!(
+            "kolabiz_dirty_check_test_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let url = format!("sqlite:{}?mode=rwc", db_path.display());
+        let opts = SqliteConnectOptions::from_str(&url).expect("valid sqlite options");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open temp pool");
+
+        sqlx::query("CREATE TABLE vouchers (id TEXT PRIMARY KEY, voucher_no TEXT, updated_at TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO vouchers (id, voucher_no, updated_at) VALUES ('v1', 'SAL-1', '2026-01-01 00:00:00')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let schema = fetch_local_schema(&mut *conn).await.unwrap();
+        assert!(
+            !has_local_dirty_rows(&mut *conn, &schema, "2026-01-02 00:00:00").await,
+            "Old row should not be marked dirty"
+        );
+        assert!(
+            has_local_dirty_rows(&mut *conn, &schema, "2026-01-01 00:01:00").await,
+            "Row within 120s lookback should be marked dirty"
         );
 
         drop(conn);
