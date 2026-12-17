@@ -589,9 +589,14 @@ async fn has_local_dirty_rows(
             continue;
         };
         if cols.iter().any(|c| c == "updated_at") {
+            let expr = if cols.iter().any(|c| c == "created_at") {
+                "COALESCE(updated_at, created_at)"
+            } else {
+                "updated_at"
+            };
             checks.push(format!(
-                "SELECT 1 FROM {} WHERE updated_at >= datetime('{}', '-120 seconds')",
-                table, last_sync
+                "SELECT 1 FROM {} WHERE {} >= datetime('{}', '-120 seconds')",
+                table, expr, last_sync
             ));
         } else if cols.iter().any(|c| c == "created_at") {
             checks.push(format!(
@@ -3024,13 +3029,46 @@ async fn sync_company_with_conn(
         // ── 6. PULL: Turso Cloud -> Local
         // Skip remote queries entirely for tables with no remote changelog entries,
         // matching row counts, and no pulled parent vouchers.
-        let pulled_parent_ids = get_child_parent_ids(
+        let mut pulled_parent_ids = get_child_parent_ids(
             table,
             &pulled_voucher_ids,
             &pulled_custom_order_ids,
             &pulled_service_order_ids,
             &pulled_product_ids,
-        );
+        )
+        .to_vec();
+
+        // When reconciling counts and remote has more child rows than local, check locally
+        // for non-deleted vouchers missing their child rows so orphan-parent gaps heal automatically.
+        if reconcile_counts
+            && !pull_only
+            && is_voucher_child
+            && (*table == "voucher_items" || *table == "journal_entries" || *table == "stock_movements")
+        {
+            if let (Some(&lc), Some(&rc)) = (local_counts.get(*table), remote_counts.get(*table)) {
+                if rc > lc {
+                    let heal_sql = match *table {
+                        "voucher_items" => "SELECT id FROM vouchers WHERE deleted_at IS NULL AND voucher_type IN ('sales_invoice', 'purchase_invoice', 'sales_return', 'purchase_return', 'sales_quotation', 'delivery_note', 'payment', 'receipt') AND id NOT IN (SELECT DISTINCT voucher_id FROM voucher_items WHERE voucher_id IS NOT NULL) LIMIT 200",
+                        "journal_entries" => "SELECT id FROM vouchers WHERE deleted_at IS NULL AND voucher_type NOT IN ('sales_quotation', 'delivery_note') AND id NOT IN (SELECT DISTINCT voucher_id FROM journal_entries WHERE voucher_id IS NOT NULL) LIMIT 200",
+                        "stock_movements" => "SELECT id FROM vouchers WHERE deleted_at IS NULL AND voucher_type IN ('sales_invoice', 'purchase_invoice', 'sales_return', 'purchase_return', 'stock_adjustment', 'stock_journal', 'opening_stock') AND id NOT IN (SELECT DISTINCT voucher_id FROM stock_movements WHERE voucher_id IS NOT NULL) LIMIT 200",
+                        _ => "",
+                    };
+                    if !heal_sql.is_empty() {
+                        if let Ok(missing_pids) = sqlx::query_scalar::<_, String>(heal_sql)
+                            .fetch_all(&mut *local_conn)
+                            .await
+                        {
+                            for pid in missing_pids {
+                                if !pulled_parent_ids.contains(&pid) {
+                                    pulled_parent_ids.push(pid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let should_pull = pull_only
             || safe_last_sync.is_none()
             || last_remote_seq == 0
@@ -3044,7 +3082,7 @@ async fn sync_company_with_conn(
             continue;
         }
 
-            let use_timestamp_fallback = pull_only || last_remote_seq == 0 || changelog_pruned || !has_pk_col;
+            let use_timestamp_fallback = pull_only || reconcile_counts || last_remote_seq == 0 || changelog_pruned || !has_pk_col;
             let pull_sql = if let Some(ref last_sync) = safe_last_sync {
                 if pull_pks_needed.len() > 200 {
                     format!("SELECT {} FROM {}", col_names.join(", "), table)
@@ -3061,13 +3099,13 @@ async fn sync_company_with_conn(
                     }
                     if is_child_table && !pulled_parent_ids.is_empty() {
                         if *table == "payment_allocations" {
-                            conds.push(format!("(payment_voucher_id IN ({0}) OR invoice_voucher_id IN ({0}))", quote_sql_list(pulled_parent_ids)));
+                            conds.push(format!("(payment_voucher_id IN ({0}) OR invoice_voucher_id IN ({0}))", quote_sql_list(&pulled_parent_ids)));
                         } else if is_custom_order_child || is_service_order_child {
-                            conds.push(format!("order_id IN ({})", quote_sql_list(pulled_parent_ids)));
+                            conds.push(format!("order_id IN ({})", quote_sql_list(&pulled_parent_ids)));
                         } else if is_product_child {
-                            conds.push(format!("product_id IN ({})", quote_sql_list(pulled_parent_ids)));
+                            conds.push(format!("product_id IN ({})", quote_sql_list(&pulled_parent_ids)));
                         } else {
-                            conds.push(format!("voucher_id IN ({})", quote_sql_list(pulled_parent_ids)));
+                            conds.push(format!("voucher_id IN ({})", quote_sql_list(&pulled_parent_ids)));
                         }
                     }
                     if !pull_pks_needed.is_empty() && has_pk_col {
@@ -3442,9 +3480,9 @@ pub fn start_background_sync(registry: Arc<DbRegistry>, interval_secs: u64) {
                         if let (Some(url), Some(token)) = (&company.cloud_url, &company.cloud_token) {
                             if !url.trim().is_empty() && !token.trim().is_empty() {
                                 if let Ok(pool) = registry.active_pool().await {
-                                    // Run full COUNT(*) reconciliation only on first poll after startup
-                                    // and periodically every 30 polls (e.g. ~30 mins at 60s interval).
-                                    let reconcile_counts = poll_count == 0 || poll_count % 30 == 0;
+                                    // Run full COUNT(*) reconciliation on first poll after startup
+                                    // and periodically every 10 polls (~10 mins at 60s interval).
+                                    let reconcile_counts = poll_count == 0 || poll_count % 10 == 0;
                                     poll_count = poll_count.wrapping_add(1);
                                     match sync_company_with_options(
                                         &pool,
@@ -3817,12 +3855,12 @@ mod tests {
             .await
             .expect("open temp pool");
 
-        sqlx::query("CREATE TABLE vouchers (id TEXT PRIMARY KEY, voucher_no TEXT, updated_at TEXT)")
+        sqlx::query("CREATE TABLE vouchers (id TEXT PRIMARY KEY, voucher_no TEXT, updated_at TEXT, created_at TEXT)")
             .execute(&pool)
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO vouchers (id, voucher_no, updated_at) VALUES ('v1', 'SAL-1', '2026-01-01 00:00:00')",
+            "INSERT INTO vouchers (id, voucher_no, updated_at, created_at) VALUES ('v1', 'SAL-1', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
         )
         .execute(&pool)
         .await
@@ -3837,6 +3875,17 @@ mod tests {
         assert!(
             has_local_dirty_rows(&mut *conn, &schema, "2026-01-01 00:01:00").await,
             "Row within 120s lookback should be marked dirty"
+        );
+
+        sqlx::query(
+            "INSERT INTO vouchers (id, voucher_no, updated_at, created_at) VALUES ('v2', 'SAL-2', NULL, '2026-01-02 00:00:00')",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert!(
+            has_local_dirty_rows(&mut *conn, &schema, "2026-01-02 00:01:00").await,
+            "Row with NULL updated_at and recent created_at must be marked dirty"
         );
 
         drop(conn);
