@@ -192,7 +192,7 @@ const RateCell = React.forwardRef<HTMLInputElement, RateCellProps>(({ rate, exTa
                 onChange(e.target.value);
             }}
             className={cn(
-                "h-7 text-xs text-right font-mono",
+                "h-7 text-xs text-right font-mono px-1.5",
                 // Suppress the focus ring until the RAF guard confirms focus stayed.
                 // This prevents the visible blink during transient focus events.
                 !isFocused && "focus-visible:ring-0 focus-visible:border-input"
@@ -629,22 +629,26 @@ export const VoucherItemsSection = React.forwardRef<VoucherItemsSectionRef, Vouc
         return [{ id: 'sl_no', label: '#', visible: true, order: -1 } as ColumnSettings, ...cols];
     }, [settings, gstSlabs, isMarginSchemeInvoice]);
 
-    // Replicate grid-cols-12 behavior dynamically
     const getGridTemplate = () => {
         return columns.map(col => {
-            if (col.id === 'sl_no') return '24px';
-            if (col.id === 'product') return '3fr';
-            if (['cgst', 'sgst', 'igst'].includes(col.id)) return '0.8fr';
-            if (['sales_rate', 'mrp', 'purchase_cost'].includes(col.id)) return '0.75fr';
-            if (['deduction', 'amount', 'discount_percent', 'discount_amount', 'tax_rate', 'gst_rate'].includes(col.id)) return '0.6fr';
-            return '1fr';
-        }).join(' ') + ' 64px';
+            if (col.id === 'sl_no') return '22px';
+            if (col.id === 'product') return 'minmax(160px, 2.5fr)';
+            if (col.id === 'unit') return 'minmax(64px, 0.85fr)';
+            if (['cgst', 'sgst', 'igst'].includes(col.id)) return 'minmax(62px, 0.8fr)';
+            if (['sales_rate', 'mrp', 'purchase_cost'].includes(col.id)) return 'minmax(66px, 0.8fr)';
+            if (col.id === 'deduction') return 'minmax(66px, 0.7fr)';
+            if (col.id === 'amount') return 'minmax(74px, 0.8fr)';
+            if (['discount_percent', 'discount_amount', 'tax_rate', 'gst_rate'].includes(col.id)) return 'minmax(56px, 0.65fr)';
+            if (col.id === 'final_qty') return 'minmax(66px, 0.85fr)';
+            if (col.id === 'total') return 'minmax(80px, 1fr)';
+            return 'minmax(66px, 0.9fr)';
+        }).join(' ') + ' 54px';
     };
 
     const gridStyle = {
         gridTemplateColumns: getGridTemplate(),
         display: 'grid',
-        gap: '0.5rem',
+        gap: '0.375rem',
         alignItems: 'center'
     };
 
@@ -672,18 +676,30 @@ export const VoucherItemsSection = React.forwardRef<VoucherItemsSectionRef, Vouc
         onSectionExit?.();
     };
 
+    const RIGHT_ALIGNED_COLS = new Set([
+        'quantity', 'rate', 'purchase_cost', 'count', 'deduction',
+        'amount', 'discount_percent', 'discount_amount', 'tax_rate',
+        'cgst', 'sgst', 'igst', 'total', 'sales_rate', 'mrp',
+        'current_stock', 'diff_qty', 'adjustment_qty',
+    ]);
+    const CENTER_ALIGNED_COLS = new Set(['sl_no', 'final_qty', 'gst_rate']);
+
     const defaultHeader = (
-        <div style={gridStyle} className="px-3 py-0.5 text-xs font-medium text-muted-foreground border-b bg-muted/20">
+        <div style={gridStyle} className="px-3 py-1 text-xs font-medium text-muted-foreground bg-muted/20">
             {columns.map(col => (
-                <div key={col.id} className={cn(
-                    col.id === 'amount' || col.id === 'total' ? 'text-right' : '',
-                    col.id === 'final_qty' || col.id === 'sl_no' ? 'text-center' : '',
-                    col.id === 'deduction' ? 'text-left' : ''
-                )}>
+                <div
+                    key={col.id}
+                    title={col.label}
+                    className={cn(
+                        'truncate',
+                        RIGHT_ALIGNED_COLS.has(col.id) ? 'text-right' : '',
+                        CENTER_ALIGNED_COLS.has(col.id) ? 'text-center' : ''
+                    )}
+                >
                     {col.label}
                 </div>
             ))}
-            <div className="w-16"></div>
+            <div />
         </div>
     );
 
@@ -1019,7 +1035,7 @@ export const VoucherItemsSection = React.forwardRef<VoucherItemsSectionRef, Vouc
                                             }
                                         }
                                     }}
-                                    className="h-7 text-xs text-right font-mono"
+                                    className="h-7 text-xs text-right font-mono px-1.5"
                                     placeholder="0.000"
                                     step="0.001"
                                     disabled={isReadOnly}
@@ -1104,7 +1120,7 @@ export const VoucherItemsSection = React.forwardRef<VoucherItemsSectionRef, Vouc
                                     data-field="count"
                                     value={item.count || 0}
                                     onChangeValue={(val) => handleNumberChange('count', val)}
-                                    className="h-7 text-xs text-right font-mono"
+                                    className="h-7 text-xs text-right font-mono px-1.5"
                                     placeholder="1.00"
                                     step="0.01"
                                     disabled={isReadOnly}
@@ -1118,7 +1134,7 @@ export const VoucherItemsSection = React.forwardRef<VoucherItemsSectionRef, Vouc
                                     data-field="deduction"
                                     value={item.deduction_per_unit || 0}
                                     onChangeValue={(val) => handleNumberChange('deduction_per_unit', val)}
-                                    className="h-7 text-xs text-left font-mono"
+                                    className="h-7 text-xs text-right font-mono px-1.5"
                                     placeholder="0.00"
                                     step="0.01"
                                     disabled={isReadOnly}
@@ -1126,14 +1142,14 @@ export const VoucherItemsSection = React.forwardRef<VoucherItemsSectionRef, Vouc
                             );
                         case 'final_qty':
                             return (
-                                <div key={col.id} className="h-7 text-xs flex items-center justify-center bg-muted/50 border border-input rounded-md font-medium font-mono">
+                                <div key={col.id} className="h-7 text-xs flex items-center justify-center px-1.5 bg-muted/50 border border-input rounded-md font-medium font-mono">
                                     {calc.finalQty.toFixed(3)}
                                 </div>
                             );
                         case 'amount':
                             // Show base (ex-tax) amount when tax-inclusive
                             return (
-                                <div key={col.id} className="h-7 text-xs flex items-center justify-start px-3 bg-muted/50 border border-input rounded-md font-medium font-mono">
+                                <div key={col.id} className="h-7 text-xs flex items-center justify-end px-2 bg-muted/50 border border-input rounded-md font-medium font-mono">
                                     {money(taxInclusive ? baseAmt : calc.amount)}
                                 </div>
                             );
@@ -1258,7 +1274,7 @@ export const VoucherItemsSection = React.forwardRef<VoucherItemsSectionRef, Vouc
                                 );
                             }
                             return (
-                                <div key={col.id} className="h-7 text-xs flex items-center justify-end px-3 bg-muted/50 border border-input rounded-md font-bold font-mono">
+                                <div key={col.id} className="h-7 text-xs flex items-center justify-end px-2 bg-muted/50 border border-input rounded-md font-bold font-mono">
                                     {money(calc.total)}
                                 </div>
                             );

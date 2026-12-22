@@ -1897,10 +1897,10 @@ export default function SalesInvoicePage() {
 
 
       {/* Form Content */}
-      <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
-        <form ref={formRef} onSubmit={handleSubmit} className="flex-1 min-h-0 p-5 max-w-7xl mx-auto flex flex-col gap-4">
+      <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+        <form ref={formRef} onSubmit={handleSubmit} className="flex-1 min-h-0 p-2.5 xl:p-5 max-w-7xl w-full mx-auto flex flex-col gap-2 xl:gap-4">
           {/* Master Section */}
-          <div className="bg-card border rounded-lg p-3 shrink-0">
+          <div className="bg-card border rounded-lg p-2 xl:p-3 shrink-0">
             <div className="flex flex-wrap lg:flex-nowrap items-end gap-3 w-full">
               {/* Customer */}
               <div ref={customerRef} className="flex-[3] min-w-[320px] flex gap-2 items-end">
@@ -2198,21 +2198,21 @@ export default function SalesInvoicePage() {
           />
 
           {/* Totals and Notes */}
-          <div className="grid grid-cols-3 gap-4 shrink-0">
+          <div className="grid grid-cols-3 gap-2 xl:gap-4 shrink-0">
             {/* Notes */}
-            <div className="col-span-1 bg-card border rounded-lg p-2.5">
+            <div className="col-span-1 bg-card border rounded-lg p-2 xl:p-2.5">
               <Label className="text-xs font-medium mb-1 block">Notes / Narration</Label>
               <Textarea
                 value={salesState.form.narration}
                 onChange={(e) => { dispatch(setSalesNarration(e.target.value)); dispatch(setSalesHasUnsavedChanges(true)); }}
                 placeholder="Additional notes or remarks..."
-                className="min-h-8 text-xs"
+                className="min-h-7 h-8 xl:min-h-8 text-xs"
                 disabled={isReadOnly}
               />
             </div>
 
             {/* Totals */}
-            <div className="col-span-2 bg-card border rounded-lg p-3 shrink-0">
+            <div className="col-span-2 bg-card border rounded-lg p-2 xl:p-3 shrink-0">
               <div className="flex justify-between items-end">
                 <div className="flex gap-3 items-end">
                   <div>
@@ -2423,7 +2423,7 @@ export default function SalesInvoicePage() {
 
           {/* Bottom Actions - Hidden in viewing mode as they are in header */}
           {!isReadOnly && (
-            <div className="flex justify-between items-center gap-2 pt-4 border-t shrink-0">
+            <div className="flex justify-between items-center gap-2 pt-2 xl:pt-4 border-t shrink-0">
               {/* Left: Profit display (only when setting is enabled) */}
               {voucherSettings?.showInvoiceProfit ? (
                 <div className="flex items-center gap-5 px-3 py-1.5 bg-muted/40 rounded-md border">

@@ -30,19 +30,24 @@ export function VoucherItemsTable({
         <div
             className={cn(
                 "bg-card border rounded-lg overflow-hidden flex flex-col",
-                height ? "shrink-0" : "flex-1 min-h-0",
+                height ? "shrink-0" : "flex-1 min-h-[180px]",
                 className
             )}
             style={height ? { height } : undefined}
         >
-            {/* Table Header */}
-            <div className="bg-muted/50 border-b shrink-0">
-                {header}
-            </div>
+            {/* Scrollable Table Container (header + rows share the same width so scrollbar never offsets columns) */}
+            <div className="overflow-y-auto flex-1 min-h-0">
+                {/* Sticky Table Header */}
+                <div className="bg-card border-b sticky top-0 z-10">
+                    <div className="bg-muted/50">
+                        {header}
+                    </div>
+                </div>
 
-            {/* Items - Scrollable */}
-            <div className="divide-y overflow-y-auto flex-1">
-                {children}
+                {/* Items */}
+                <div className="divide-y">
+                    {children}
+                </div>
             </div>
 
             {/* Add Item Button */}

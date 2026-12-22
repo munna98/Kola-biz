@@ -81,7 +81,7 @@ export function VoucherPageHeader({
     const displayVoucherNo = mode === 'new' ? nextVoucherNo : voucherNo;
 
     return (
-        <div className="border-b bg-card/50 px-5 py-3 backdrop-blur-sm shrink-0 h-[65px] flex items-center z-0">
+        <div className="border-b bg-card/50 px-4 py-2 xl:px-5 xl:py-3 backdrop-blur-sm shrink-0 h-[52px] xl:h-[65px] flex items-center z-0">
             <div className="flex items-center justify-between w-full">
                 {/* Left Section */}
                 <div className="flex items-center gap-3">
