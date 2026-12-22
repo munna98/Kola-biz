@@ -10,8 +10,9 @@ import type { Product } from '@/lib/tauri';
 import { buildProductComboboxOption, getProductComboboxHeaderColumns, getProductComboboxWidthClass, type ProductComboboxDisplaySettings, DEFAULT_COMBOBOX_DISPLAY_SETTINGS, type ProductComboboxColumnWidths, DEFAULT_COMBOBOX_COLUMN_WIDTHS } from '@/lib/combobox-helpers';
 
 interface LedgerAccount {
-    id: number;
+    id: number | string;
     account_name: string;
+    account_code?: string;
     address_line_1?: string;
     phone?: string;
 }
@@ -108,6 +109,25 @@ export function VoucherLedgerSection({
         }
     }, [showProductSelect, comboboxDisplaySettings.show_stock]);
 
+    const ledgerOptions = React.useMemo(() => {
+        return [...ledgers]
+            .sort((a, b) => (a.account_name || '').localeCompare(b.account_name || ''))
+            .map((l) => {
+                const keywords = [
+                    l.account_code,
+                    l.phone,
+                    l.phone ? l.phone.replace(/\D/g, '') : undefined,
+                ].filter(Boolean) as string[];
+                return {
+                    value: l.account_name,
+                    label: l.account_name,
+                    subLabel: [l.phone, l.address_line_1].filter(Boolean).join(' • ') || undefined,
+                    searchString: `${l.account_name} ${l.phone || ''} ${l.address_line_1 || ''}`.trim(),
+                    keywords: keywords.length > 0 ? keywords : undefined,
+                };
+            });
+    }, [ledgers]);
+
     const gridStyle = {
         gridTemplateColumns: showProductSelect
             ? '24px 4fr 3fr 2fr 4fr 32px'
@@ -156,13 +176,7 @@ export function VoucherLedgerSection({
                         <Combobox
                             value={item.description}
                             popoverClassName="w-[460px]"
-                            options={ledgers.map(l => ({
-                                value: l.account_name,
-                                label: l.account_name,
-                                subLabel: [l.phone, l.address_line_1].filter(Boolean).join(' • ') || undefined,
-                                searchString: `${l.account_name} ${l.phone || ''} ${l.address_line_1 || ''}`.trim(),
-                                keywords: l.phone ? [l.phone, l.phone.replace(/\D/g, '')].filter(Boolean) : undefined,
-                            }))}
+                            options={ledgerOptions}
                             onChange={(val) => onUpdateItem(index, 'description', val)}
                             placeholder="Select Ledger"
                             searchPlaceholder="Search ledgers..."

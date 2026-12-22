@@ -61,10 +61,13 @@ interface ComboboxProps {
   onPageDown?: (value: string | number) => void
 }
 
-const defaultComboboxFilter = (value: string, search: string, keywords?: string[]) => {
-  const searchTrim = search.trim().toLowerCase();
-  if (!searchTrim) return 1;
-
+const scoreTokensMatch = (
+  targetLower: string,
+  targetTokens: string[],
+  searchTrim: string,
+  searchTokens: string[],
+  keywords?: string[]
+): number => {
   // 1. Exact match on explicit keywords (e.g. barcode "130" or item code "130")
   if (keywords && keywords.length > 0) {
     for (const kw of keywords) {
@@ -76,11 +79,8 @@ const defaultComboboxFilter = (value: string, search: string, keywords?: string[
     }
   }
 
-  const valueLower = value.toLowerCase();
-  const valueTokens = valueLower.split(/[\s\-:\/\\]+/).filter(Boolean);
-
   // 2. Exact match on individual tokens in value (e.g. code/barcode embedded in searchString)
-  for (const token of valueTokens) {
+  for (const token of targetTokens) {
     if (token === searchTrim) {
       return 900;
     }
@@ -103,7 +103,7 @@ const defaultComboboxFilter = (value: string, search: string, keywords?: string[
 
   // 4. Prefix match on value tokens
   let bestTokenScore = 0;
-  for (const token of valueTokens) {
+  for (const token of targetTokens) {
     if (token.startsWith(searchTrim)) {
       const lenDiff = token.length - searchTrim.length;
       const score = Math.max(50, 400 - lenDiff * 10);
@@ -112,7 +112,34 @@ const defaultComboboxFilter = (value: string, search: string, keywords?: string[
   }
   if (bestTokenScore > 0) return bestTokenScore;
 
-  // 5. Substring match on explicit keywords (e.g. searching part of a phone number)
+  // 5. Multi-word token matching (all search words match tokens in target)
+  if (searchTokens.length > 1) {
+    let allMatched = true;
+    let totalTokenScore = 0;
+    for (const st of searchTokens) {
+      let bestWordScore = 0;
+      for (const token of targetTokens) {
+        if (token === st) {
+          bestWordScore = Math.max(bestWordScore, 220);
+        } else if (token.startsWith(st)) {
+          bestWordScore = Math.max(bestWordScore, 160);
+        } else if (token.includes(st)) {
+          bestWordScore = Math.max(bestWordScore, 80);
+        }
+      }
+      if (bestWordScore === 0) {
+        allMatched = false;
+        break;
+      }
+      totalTokenScore += bestWordScore;
+    }
+    if (allMatched) {
+      const avgScore = Math.round(totalTokenScore / searchTokens.length);
+      return targetLower.includes(searchTrim) ? avgScore + 40 : avgScore;
+    }
+  }
+
+  // 6. Substring match on explicit keywords (e.g. searching part of a phone number)
   if (keywords && keywords.length > 0) {
     for (const kw of keywords) {
       if (!kw) continue;
@@ -123,7 +150,7 @@ const defaultComboboxFilter = (value: string, search: string, keywords?: string[
     }
   }
 
-  // 6. Numeric digits match for phone numbers (without gluing unrelated numbers across fields)
+  // 7. Numeric digits match for phone numbers (without gluing unrelated numbers across fields)
   if (!/[a-z]/i.test(searchTrim)) {
     const searchDigits = searchTrim.replace(/\D/g, '');
     if (searchDigits.length >= 3) {
@@ -141,7 +168,7 @@ const defaultComboboxFilter = (value: string, search: string, keywords?: string[
         }
         if (bestDigitScore > 0) return bestDigitScore;
       }
-      const valueChunks = valueLower.split(/\s+/);
+      const valueChunks = targetLower.split(/\s+/);
       let bestChunkScore = 0;
       for (const chunk of valueChunks) {
         if (/[a-z]/i.test(chunk)) continue;
@@ -155,12 +182,45 @@ const defaultComboboxFilter = (value: string, search: string, keywords?: string[
     }
   }
 
-  // 7. Substring match on full value
-  if (valueLower.includes(searchTrim)) {
+  // 8. Substring match on full value
+  if (targetLower.includes(searchTrim)) {
     return 10;
   }
 
   return 0;
+};
+
+const defaultComboboxFilter = (value: string, search: string, keywords?: string[], label?: string) => {
+  const searchTrim = search.trim().toLowerCase();
+  if (!searchTrim) return 1;
+
+  const searchTokens = searchTrim.split(/[\s\-:\/\\]+/).filter(Boolean);
+  const valueLower = value.toLowerCase();
+  const valueTokens = valueLower.split(/[\s\-:\/\\]+/).filter(Boolean);
+
+  let score = scoreTokensMatch(valueLower, valueTokens, searchTrim, searchTokens, keywords);
+  if (score === 0) return 0;
+
+  // Prioritize matches in the primary label (e.g. party/ledger name) over secondary
+  // metadata in searchString (e.g. address_line_1), while keeping exact keyword
+  // matches (e.g. product barcode/code at 1000) at top priority.
+  if (label) {
+    const labelLower = label.trim().toLowerCase();
+    if (labelLower === searchTrim) {
+      score = Math.max(score, 980);
+    } else if (labelLower.startsWith(searchTrim)) {
+      const lenDiff = labelLower.length - searchTrim.length;
+      score = Math.max(score, Math.max(700, 880 - lenDiff * 2));
+    } else {
+      const labelTokens = labelLower.split(/[\s\-:\/\\]+/).filter(Boolean);
+      const labelScore = scoreTokensMatch(labelLower, labelTokens, searchTrim, searchTokens);
+      if (labelScore > 0) {
+        score = Math.max(score, labelScore + 150);
+      }
+    }
+  }
+
+  return score;
 };
 
 export const Combobox = React.forwardRef<HTMLButtonElement, ComboboxProps & { disabled?: boolean }>(({
@@ -205,14 +265,19 @@ export const Combobox = React.forwardRef<HTMLButtonElement, ComboboxProps & { di
     const scored: { option: ComboboxOption; score: number }[] = [];
     for (const opt of options) {
       const val = opt.searchString || String(opt.label);
-      const score = filterFn(val, inputValue, opt.keywords);
+      const score = filter
+        ? filterFn(val, inputValue, opt.keywords)
+        : defaultComboboxFilter(val, inputValue, opt.keywords, String(opt.label));
       if (score > 0) {
         scored.push({ option: opt, score });
       }
     }
-    scored.sort((a, b) => b.score - a.score);
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return String(a.option.label).localeCompare(String(b.option.label));
+    });
     return scored.map((s) => s.option);
-  }, [options, inputValue, filterFn, open]);
+  }, [options, inputValue, filter, filterFn, open]);
 
   const handleFocus = React.useCallback(() => {
     if (skipOpen.current || isPointerDown.current) {
