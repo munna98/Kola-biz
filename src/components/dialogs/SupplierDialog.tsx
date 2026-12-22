@@ -122,7 +122,8 @@ export default function SupplierDialog({ open, onOpenChange, supplierToEdit, onS
             }
             onSave(result);
         } catch (error) {
-            toast.error(supplierToEdit ? 'Failed to update supplier' : 'Failed to create supplier');
+            const msg = error instanceof Error ? error.message : String(error);
+            toast.error(msg || (supplierToEdit ? 'Failed to update supplier' : 'Failed to create supplier'));
             console.error(error);
         }
     };

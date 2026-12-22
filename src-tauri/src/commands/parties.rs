@@ -1,3 +1,4 @@
+use crate::commands::accounts::ensure_unique_ledger_name;
 use crate::company_db::DbRegistry;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -124,6 +125,7 @@ pub async fn create_customer(
 ) -> Result<Customer, String> {
     let pool = registry.active_pool().await?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    ensure_unique_ledger_name(&mut *tx, &customer.name, None, None).await?;
     let id = Uuid::now_v7().to_string();
     let code = if let Some(c) = &customer.code {
         if c.trim().is_empty() {
@@ -201,6 +203,7 @@ pub async fn batch_create_customers(
         .unwrap_or(101);
 
     for customer in customers {
+        ensure_unique_ledger_name(&mut *tx, &customer.name, None, None).await?;
         let id = Uuid::now_v7().to_string();
         let code = if let Some(c) = &customer.code {
             if c.trim().is_empty() {
@@ -272,6 +275,7 @@ pub async fn update_customer(
     customer: CreateCustomer,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
+    ensure_unique_ledger_name(&pool, &customer.name, None, Some(&id)).await?;
     sqlx::query(
         "UPDATE customers SET name = ?, email = ?, phone = ?, address_line_1 = ?, address_line_2 = ?, address_line_3 = ?, city = ?, state = ?, postal_code = ?, country = ?, gstin = ?, currency = ?, route_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
     )
@@ -382,6 +386,18 @@ pub async fn restore_customer(
     id: String,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
+    let customer_name: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM customers WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Some(name) = customer_name {
+        ensure_unique_ledger_name(&pool, &name, None, Some(&id)).await?;
+    }
+
     sqlx::query("UPDATE customers SET is_active = 1, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)
@@ -554,6 +570,7 @@ pub async fn create_supplier(
 ) -> Result<Supplier, String> {
     let pool = registry.active_pool().await?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    ensure_unique_ledger_name(&mut *tx, &supplier.name, None, None).await?;
     let id = Uuid::now_v7().to_string();
     let code = if let Some(c) = &supplier.code {
         if c.trim().is_empty() {
@@ -631,6 +648,7 @@ pub async fn batch_create_suppliers(
         .unwrap_or(101);
 
     for supplier in suppliers {
+        ensure_unique_ledger_name(&mut *tx, &supplier.name, None, None).await?;
         let id = Uuid::now_v7().to_string();
         let code = if let Some(c) = &supplier.code {
             if c.trim().is_empty() {
@@ -702,6 +720,7 @@ pub async fn update_supplier(
     supplier: CreateSupplier,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
+    ensure_unique_ledger_name(&pool, &supplier.name, None, Some(&id)).await?;
     sqlx::query(
         "UPDATE suppliers SET name = ?, email = ?, phone = ?, address_line_1 = ?, address_line_2 = ?, address_line_3 = ?, city = ?, state = ?, postal_code = ?, country = ?, gstin = ?, currency = ?, route_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
     )
@@ -811,6 +830,18 @@ pub async fn restore_supplier(
     id: String,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
+    let supplier_name: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM suppliers WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Some(name) = supplier_name {
+        ensure_unique_ledger_name(&pool, &name, None, Some(&id)).await?;
+    }
+
     sqlx::query("UPDATE suppliers SET is_active = 1, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)

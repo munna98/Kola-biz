@@ -113,7 +113,8 @@ export default function ChartOfAccountDialog({
             onOpenChange(false);
             resetForm();
         } catch (error) {
-            toast.error(accountToEdit ? 'Failed to update account' : 'Failed to create account');
+            const msg = error instanceof Error ? error.message : String(error);
+            toast.error(msg || (accountToEdit ? 'Failed to update account' : 'Failed to create account'));
             console.error(error);
         }
     };

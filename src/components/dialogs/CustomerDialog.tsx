@@ -140,7 +140,8 @@ export default function CustomerDialog({ open, onOpenChange, customerToEdit, onS
             }
             onSave(result);
         } catch (error) {
-            toast.error(customerToEdit ? 'Failed to update customer' : 'Failed to create customer');
+            const msg = error instanceof Error ? error.message : String(error);
+            toast.error(msg || (customerToEdit ? 'Failed to update customer' : 'Failed to create customer'));
             console.error(error);
         }
     };

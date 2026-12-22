@@ -1,3 +1,4 @@
+use crate::commands::accounts::ensure_unique_ledger_name;
 use crate::company_db::DbRegistry;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -101,6 +102,7 @@ pub async fn create_employee(
 ) -> Result<String, String> {
     let pool = registry.active_pool().await?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    ensure_unique_ledger_name(&mut *tx, &data.name, None, None).await?;
 
     let employee_id = Uuid::now_v7().to_string();
     let account_id = Uuid::now_v7().to_string();
@@ -211,6 +213,7 @@ pub async fn update_employee(
 ) -> Result<String, String> {
     let pool = registry.active_pool().await?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    ensure_unique_ledger_name(&mut *tx, &data.name, None, Some(&data.id)).await?;
 
     let account_group_val = data
         .account_group
@@ -265,6 +268,8 @@ pub async fn update_employee(
     let derived_type = resolve_account_type(&mut tx, account_group_val)
         .await
         .unwrap_or_else(|| "Expense".to_string());
+
+    ensure_unique_ledger_name(&mut *tx, &data.name, account_id.as_deref(), Some(&data.id)).await?;
 
     if let Some(acc_id) = account_id {
         sqlx::query(

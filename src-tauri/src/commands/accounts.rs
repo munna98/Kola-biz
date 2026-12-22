@@ -149,12 +149,52 @@ pub async fn get_next_account_code(
     get_next_account_code_helper(&pool, &account_type).await
 }
 
+pub(crate) async fn ensure_unique_ledger_name<'e, E>(
+    executor: E,
+    name: &str,
+    exclude_account_id: Option<&str>,
+    exclude_party_id: Option<&str>,
+) -> Result<(), String>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Ledger name cannot be empty".to_string());
+    }
+
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM chart_of_accounts
+         WHERE deleted_at IS NULL
+           AND LOWER(TRIM(account_name)) = LOWER(?)
+           AND (? IS NULL OR id != ?)
+           AND (? IS NULL OR party_id IS NULL OR party_id != ?)
+         LIMIT 1",
+    )
+    .bind(trimmed)
+    .bind(exclude_account_id)
+    .bind(exclude_account_id)
+    .bind(exclude_party_id)
+    .bind(exclude_party_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if existing.is_some() {
+        return Err(format!("A ledger with the name '{}' already exists", trimmed));
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn create_chart_of_account(
     registry: State<'_, Arc<DbRegistry>>,
     account: CreateChartOfAccount,
 ) -> Result<ChartOfAccount, String> {
     let pool = registry.active_pool().await?;
+    let trimmed_name = account.account_name.trim().to_string();
+    ensure_unique_ledger_name(&pool, &trimmed_name, None, None).await?;
     let opening_balance = account.opening_balance.unwrap_or(0.0);
     let opening_balance_type = account
         .opening_balance_type
@@ -174,7 +214,7 @@ pub async fn create_chart_of_account(
     )
     .bind(&id)
     .bind(&final_code)
-    .bind(&account.account_name)
+    .bind(&trimmed_name)
     .bind(&account.account_type)
     .bind(&account.account_group)
     .bind(&account.description)
@@ -304,6 +344,8 @@ pub async fn update_chart_of_account(
     account: CreateChartOfAccount,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
+    let trimmed_name = account.account_name.trim().to_string();
+    ensure_unique_ledger_name(&pool, &trimmed_name, Some(&id), None).await?;
     let new_opening_balance = account.opening_balance.unwrap_or(0.0);
     let opening_balance_type = account
         .opening_balance_type
@@ -335,7 +377,7 @@ pub async fn update_chart_of_account(
          WHERE id = ?"
     )
     .bind(&account.account_code)
-    .bind(&account.account_name)
+    .bind(&trimmed_name)
     .bind(&account.account_type)
     .bind(&account.account_group)
     .bind(&account.description)
@@ -599,6 +641,18 @@ pub async fn restore_chart_of_account(
     id: String,
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
+    let account_name: Option<String> = sqlx::query_scalar(
+        "SELECT account_name FROM chart_of_accounts WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Some(name) = account_name {
+        ensure_unique_ledger_name(&pool, &name, Some(&id), None).await?;
+    }
+
     sqlx::query("UPDATE chart_of_accounts SET is_active = 1, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&pool)
