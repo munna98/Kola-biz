@@ -1415,7 +1415,7 @@ export default function ServiceOrdersPage() {
     };
 
     // WhatsApp Alert
-    const sendWhatsAppAlert = (order: ServiceOrder) => {
+    const sendWhatsAppAlert = async (order: ServiceOrder) => {
         const rawPhone = order.customer_phone?.replace(/[^0-9]/g, '') || '';
         if (!rawPhone) {
             toast.error('No phone number recorded for this customer');
@@ -1430,8 +1430,12 @@ export default function ServiceOrdersPage() {
         } else {
             message = `Hello ${order.customer_name}, update on your repair (Job #${order.order_no}): Status is currently ${order.status.replace('_', ' ').toUpperCase()}.`;
         }
-        const url = `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
-        window.open(url, '_blank');
+        try {
+            await invoke('open_whatsapp_url', { phone, message });
+            toast.success('Opening WhatsApp…');
+        } catch (err: any) {
+            toast.error(err?.toString() || 'Could not open WhatsApp');
+        }
     };
 
     // ==================== RENDER: TOP HEADER BAR ====================
