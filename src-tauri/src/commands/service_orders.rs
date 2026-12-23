@@ -844,8 +844,8 @@ pub async fn update_service_order(
         None => return Err("Service order not found".to_string()),
     };
 
-    if status == "delivered" || status == "cancelled" || final_invoice_id.is_some() {
-        return Err("Cannot edit an order that has already been delivered and invoiced".to_string());
+    if status == "cancelled" {
+        return Err("Cannot edit a cancelled service order".to_string());
     }
 
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
@@ -986,6 +986,231 @@ pub async fn update_service_order(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+    }
+
+    // If order was already converted to a service invoice, synchronize the linked invoice and entries
+    if let Some(inv_id) = &final_invoice_id {
+        let inv_exists: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) > 0 FROM vouchers WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(inv_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(false);
+
+        if inv_exists {
+            let customer_account_id: String = sqlx::query_scalar(
+                "SELECT id FROM chart_of_accounts WHERE (id = ?1 OR party_id = ?1) AND deleted_at IS NULL LIMIT 1",
+            )
+            .bind(&data.customer_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| data.customer_id.clone());
+
+            let inv_narration: String = sqlx::query_scalar(
+                "SELECT COALESCE(narration, '') FROM vouchers WHERE id = ?",
+            )
+            .bind(inv_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap_or(None)
+            .filter(|s: &String| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Service invoice for order {}", order_no));
+
+            sqlx::query(
+                "UPDATE vouchers SET
+                 party_id = ?, subtotal = ?, discount_rate = ?, discount_amount = ?,
+                 total_amount = ?, grand_total = ?, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?",
+            )
+            .bind(&customer_account_id)
+            .bind(subtotal)
+            .bind(discount_rate)
+            .bind(discount_amount)
+            .bind(total_amount)
+            .bind(total_amount)
+            .bind(inv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+
+            sqlx::query("DELETE FROM voucher_items WHERE voucher_id = ?")
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            for p in &data.parts {
+                let vi_id = Uuid::now_v7().to_string();
+                let desc = match p.description.as_deref() {
+                    Some(d) if !d.trim().is_empty() => d.to_string(),
+                    _ => sqlx::query_scalar::<_, String>("SELECT name FROM products WHERE id = ?")
+                        .bind(&p.product_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .unwrap_or(None)
+                        .unwrap_or_default(),
+                };
+                let selling_amt = round2(p.selling_amount.unwrap_or(p.quantity * p.selling_rate));
+                sqlx::query(
+                    "INSERT INTO voucher_items (id, voucher_id, item_type, product_id, description, initial_quantity, count, deduction_per_unit, final_quantity, unit_id, base_quantity, rate, amount, net_amount, tax_rate, tax_amount)
+                     VALUES (?, ?, 'product', ?, ?, ?, 0, 0.0, ?, ?, ?, ?, ?, ?, 0, 0)",
+                )
+                .bind(&vi_id)
+                .bind(inv_id)
+                .bind(&p.product_id)
+                .bind(&desc)
+                .bind(p.quantity)
+                .bind(p.quantity)
+                .bind(&p.unit_id)
+                .bind(p.quantity)
+                .bind(p.selling_rate)
+                .bind(selling_amt)
+                .bind(selling_amt)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+
+            for l in &data.labour {
+                let vi_id = Uuid::now_v7().to_string();
+                let amt = round2(l.amount);
+                sqlx::query(
+                    "INSERT INTO voucher_items (id, voucher_id, item_type, service_id, description, initial_quantity, count, deduction_per_unit, final_quantity, base_quantity, rate, amount, net_amount, tax_rate, tax_amount)
+                     VALUES (?, ?, 'service', ?, ?, ?, 0, 0.0, ?, ?, ?, ?, ?, 0, 0)",
+                )
+                .bind(&vi_id)
+                .bind(inv_id)
+                .bind(&l.service_id)
+                .bind(&l.description)
+                .bind(l.quantity)
+                .bind(l.quantity)
+                .bind(l.quantity)
+                .bind(l.rate)
+                .bind(amt)
+                .bind(amt)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+
+            sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // 1. Dr Customer AR: total_amount
+            let je_cust = Uuid::now_v7().to_string();
+            sqlx::query("INSERT INTO journal_entries (id, voucher_id, account_id, debit, credit, narration) VALUES (?, ?, ?, ?, 0, ?)")
+                .bind(&je_cust)
+                .bind(inv_id)
+                .bind(&customer_account_id)
+                .bind(total_amount)
+                .bind(&inv_narration)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // 2. Cr Parts Sales (4001): total_parts_billed
+            if total_parts_billed > 0.0 {
+                let sales_account_id: String = sqlx::query_scalar(
+                    "SELECT id FROM chart_of_accounts WHERE account_code = '4001' LIMIT 1",
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("Sales account (4001) not found: {}", e))?;
+
+                let je_sales = Uuid::now_v7().to_string();
+                sqlx::query("INSERT INTO journal_entries (id, voucher_id, account_id, debit, credit, narration) VALUES (?, ?, ?, 0, ?, ?)")
+                    .bind(&je_sales)
+                    .bind(inv_id)
+                    .bind(&sales_account_id)
+                    .bind(total_parts_billed)
+                    .bind(&inv_narration)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+
+            // 3. Cr Services Revenue (4002, fallback 4001): total_labour_cost
+            if total_labour_cost > 0.0 {
+                let service_account_id: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM chart_of_accounts WHERE account_code = '4002' LIMIT 1",
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+                let fallback_acc_id: String = match service_account_id {
+                    Some(acc) => acc,
+                    None => {
+                        sqlx::query_scalar("SELECT id FROM chart_of_accounts WHERE account_code = '4001' LIMIT 1")
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    }
+                };
+
+                let je_service = Uuid::now_v7().to_string();
+                sqlx::query("INSERT INTO journal_entries (id, voucher_id, account_id, debit, credit, narration) VALUES (?, ?, ?, 0, ?, ?)")
+                    .bind(&je_service)
+                    .bind(inv_id)
+                    .bind(&fallback_acc_id)
+                    .bind(total_labour_cost)
+                    .bind(&inv_narration)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+
+            // 4. Dr Discount Allowed (5007)
+            if discount_amount > 0.0 {
+                let dis_acc: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM chart_of_accounts WHERE account_code = '5007' LIMIT 1",
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+                if let Some(acc_id) = dis_acc {
+                    let je_disc = Uuid::now_v7().to_string();
+                    sqlx::query("INSERT INTO journal_entries (id, voucher_id, account_id, debit, credit, narration) VALUES (?, ?, ?, ?, 0, ?)")
+                        .bind(&je_disc)
+                        .bind(inv_id)
+                        .bind(&acc_id)
+                        .bind(discount_amount)
+                        .bind(&inv_narration)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+
+            let total_allocated: f64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(allocated_amount), 0.0) FROM payment_allocations WHERE invoice_voucher_id = ?",
+            )
+            .bind(inv_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(0.0);
+
+            let inv_payment_status = if total_allocated >= total_amount && total_amount > 0.0 {
+                "paid"
+            } else if total_allocated > 0.0 {
+                "partially_paid"
+            } else {
+                "unpaid"
+            };
+
+            sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+                .bind(inv_payment_status)
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
     }
 
     tx.commit().await.map_err(|e| e.to_string())?;

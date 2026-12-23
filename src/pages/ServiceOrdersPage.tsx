@@ -616,8 +616,8 @@ export default function ServiceOrdersPage() {
 
     const openEditOrder = (targetTab: string = 'device') => {
         if (!currentOrder || !currentDetail) return;
-        if (currentOrder.status === 'delivered') {
-            toast.error('Delivered and invoiced orders cannot be edited');
+        if (currentOrder.status === 'cancelled') {
+            toast.error('Cancelled orders cannot be edited');
             return;
         }
 
@@ -973,6 +973,8 @@ export default function ServiceOrdersPage() {
                     commission_type: currentDetail.order.commission_type,
                     commission_rate: currentDetail.order.commission_rate,
                     estimated_cost: currentDetail.order.estimated_cost,
+                    discount_rate: currentDetail.order.discount_rate || 0,
+                    discount_amount: currentDetail.order.discount_amount || 0,
                     advance_amount: currentDetail.order.advance_amount,
                     cash_bank_account_id: null,
                     reference: currentDetail.order.reference,
@@ -1105,6 +1107,8 @@ export default function ServiceOrdersPage() {
                     commission_type: currentDetail.order.commission_type,
                     commission_rate: currentDetail.order.commission_rate,
                     estimated_cost: currentDetail.order.estimated_cost,
+                    discount_rate: currentDetail.order.discount_rate || 0,
+                    discount_amount: currentDetail.order.discount_amount || 0,
                     advance_amount: currentDetail.order.advance_amount,
                     cash_bank_account_id: null,
                     reference: currentDetail.order.reference,
@@ -1279,6 +1283,8 @@ export default function ServiceOrdersPage() {
                     commission_type: currentDetail.order.commission_type,
                     commission_rate: currentDetail.order.commission_rate,
                     estimated_cost: currentDetail.order.estimated_cost,
+                    discount_rate: currentDetail.order.discount_rate || 0,
+                    discount_amount: currentDetail.order.discount_amount || 0,
                     advance_amount: currentDetail.order.advance_amount,
                     cash_bank_account_id: null,
                     reference: currentDetail.order.reference,
@@ -1605,7 +1611,7 @@ export default function ServiceOrdersPage() {
                                 )}
 
                                 <div className="flex items-center gap-1 border-l pl-2 ml-1">
-                                    {currentOrder.status !== 'delivered' && (
+                                    {currentOrder.status !== 'cancelled' && (
                                         <Button
                                             variant="outline"
                                             size="icon"
@@ -1988,7 +1994,7 @@ export default function ServiceOrdersPage() {
                                 <span className="font-semibold text-xs text-muted-foreground">
                                     Inventory Spare Parts Consumed
                                 </span>
-                                {o.status !== 'delivered' && o.status !== 'cancelled' && (
+                                {o.status !== 'cancelled' && (
                                     <Button
                                         size="sm"
                                         variant="outline"
@@ -2010,7 +2016,7 @@ export default function ServiceOrdersPage() {
                                             <th className="p-2.5 text-right w-28 font-semibold text-muted-foreground">Cost Price</th>
                                             <th className="p-2.5 text-right w-28 font-semibold text-muted-foreground">Selling Rate</th>
                                             <th className="p-2.5 text-right w-28 font-semibold text-muted-foreground">Amount</th>
-                                            {o.status !== 'delivered' && o.status !== 'cancelled' && (
+                                            {o.status !== 'cancelled' && (
                                                 <th className="p-2.5 text-center w-12 font-semibold text-muted-foreground">Action</th>
                                             )}
                                         </tr>
@@ -2033,7 +2039,7 @@ export default function ServiceOrdersPage() {
                                                     <td className="p-2.5 text-right font-mono text-muted-foreground">{money(p.cost_rate)}</td>
                                                     <td className="p-2.5 text-right font-mono">{money(p.selling_rate)}</td>
                                                     <td className="p-2.5 text-right font-mono font-bold text-foreground">{money(p.selling_amount)}</td>
-                                                    {o.status !== 'delivered' && o.status !== 'cancelled' && (
+                                                    {o.status !== 'cancelled' && (
                                                         <td className="p-2.5 text-center">
                                                             <Button
                                                                 size="icon"
@@ -2053,7 +2059,7 @@ export default function ServiceOrdersPage() {
                                     <tfoot className="border-t bg-muted/20 font-semibold">
                                         <tr>
                                             <td colSpan={4} className="p-2.5 text-left">
-                                                {o.status !== 'delivered' && o.status !== 'cancelled' && (
+                                                {o.status !== 'cancelled' && (
                                                     <Button
                                                         type="button"
                                                         variant="ghost"
@@ -2066,7 +2072,7 @@ export default function ServiceOrdersPage() {
                                                 )}
                                             </td>
                                             <td className="p-2.5 text-right font-mono text-primary font-bold">{money(o.total_parts_billed)}</td>
-                                            {o.status !== 'delivered' && o.status !== 'cancelled' && <td />}
+                                            {o.status !== 'cancelled' && <td />}
                                         </tr>
                                     </tfoot>
                                 </table>
@@ -2079,7 +2085,7 @@ export default function ServiceOrdersPage() {
                                 <span className="font-semibold text-xs text-muted-foreground">
                                     Labour &amp; Repair Services
                                 </span>
-                                {o.status !== 'delivered' && o.status !== 'cancelled' && (
+                                {o.status !== 'cancelled' && (
                                     <Button
                                         size="sm"
                                         variant="outline"
@@ -2100,7 +2106,7 @@ export default function ServiceOrdersPage() {
                                             <th className="p-2.5 text-center w-16 font-semibold text-muted-foreground">Qty</th>
                                             <th className="p-2.5 text-right w-28 font-semibold text-muted-foreground">Rate</th>
                                             <th className="p-2.5 text-right w-28 font-semibold text-muted-foreground">Amount</th>
-                                            {o.status !== 'delivered' && o.status !== 'cancelled' && (
+                                            {o.status !== 'cancelled' && (
                                                 <th className="p-2.5 text-center w-12 font-semibold text-muted-foreground">Action</th>
                                             )}
                                         </tr>
@@ -2119,7 +2125,7 @@ export default function ServiceOrdersPage() {
                                                     <td className="p-2.5 text-center font-mono">{l.quantity}</td>
                                                     <td className="p-2.5 text-right font-mono">{money(l.rate)}</td>
                                                     <td className="p-2.5 text-right font-mono font-bold text-foreground">{money(l.amount)}</td>
-                                                    {o.status !== 'delivered' && o.status !== 'cancelled' && (
+                                                    {o.status !== 'cancelled' && (
                                                         <td className="p-2.5 text-center">
                                                             <Button
                                                                 size="icon"
@@ -2139,7 +2145,7 @@ export default function ServiceOrdersPage() {
                                     <tfoot className="border-t bg-muted/20 font-semibold">
                                         <tr>
                                             <td colSpan={3} className="p-2.5 text-left">
-                                                {o.status !== 'delivered' && o.status !== 'cancelled' && (
+                                                {o.status !== 'cancelled' && (
                                                     <Button
                                                         type="button"
                                                         variant="ghost"
@@ -2152,7 +2158,7 @@ export default function ServiceOrdersPage() {
                                                 )}
                                             </td>
                                             <td className="p-2.5 text-right font-mono text-primary font-bold">{money(o.total_labour_cost)}</td>
-                                            {o.status !== 'delivered' && o.status !== 'cancelled' && <td />}
+                                            {o.status !== 'cancelled' && <td />}
                                         </tr>
                                     </tfoot>
                                 </table>
