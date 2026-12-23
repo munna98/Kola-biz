@@ -32,6 +32,7 @@ pub struct ServiceOrder {
     pub estimated_cost: f64,
     pub advance_amount: f64,
     pub advance_voucher_id: Option<String>,
+    pub advance_payment_account_id: Option<String>,
     pub total_parts_cost: f64,
     pub total_parts_billed: f64,
     pub total_labour_cost: f64,
@@ -40,6 +41,8 @@ pub struct ServiceOrder {
     pub total_amount: f64,
     pub final_invoice_id: Option<String>,
     pub final_invoice_no: Option<String>,
+    pub final_payment_voucher_id: Option<String>,
+    pub final_payment_account_id: Option<String>,
     pub status: String,
     pub payment_status: String,
     pub total_paid: f64,
@@ -141,6 +144,8 @@ pub struct CreateServiceOrder {
     pub estimated_cost: Option<f64>,
     pub advance_amount: Option<f64>,
     pub cash_bank_account_id: Option<String>,
+    pub advance_payment_account_id: Option<String>,
+    pub final_payment_account_id: Option<String>,
     pub reference: Option<String>,
     pub narration: Option<String>,
     pub discount_rate: Option<f64>,
@@ -206,6 +211,45 @@ fn calculate_commission(comm_type: &str, comm_rate: f64, labour_total: f64) -> f
         "fixed" => round2(comm_rate),
         _ => round2(labour_total * (comm_rate / 100.0)), // default "percentage"
     }
+}
+
+async fn update_receipt_payment_account(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    receipt_id: &str,
+    new_account_id: &str,
+) -> Result<(), String> {
+    let current_account: Option<String> = sqlx::query_scalar(
+        "SELECT account_id FROM vouchers WHERE id = ? AND voucher_type = 'receipt' AND deleted_at IS NULL",
+    )
+    .bind(receipt_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .flatten();
+
+    if current_account.as_deref() == Some(new_account_id) {
+        return Ok(());
+    }
+
+    sqlx::query(
+        "UPDATE vouchers SET account_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'receipt' AND deleted_at IS NULL",
+    )
+    .bind(new_account_id)
+    .bind(receipt_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    sqlx::query(
+        "UPDATE journal_entries SET account_id = ? WHERE voucher_id = ? AND debit > 0",
+    )
+    .bind(new_account_id)
+    .bind(receipt_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
 }
 
 async fn insert_part_with_stock_journal(
@@ -440,12 +484,15 @@ pub async fn list_service_orders(
             COALESCE(emp.name, '') as technician_name,
             so.commission_type, so.commission_rate, so.commission_amount,
             so.estimated_cost, so.advance_amount, so.advance_voucher_id,
+            (SELECT account_id FROM vouchers WHERE id = so.advance_voucher_id AND deleted_at IS NULL LIMIT 1) as advance_payment_account_id,
             so.total_parts_cost, so.total_parts_billed, so.total_labour_cost,
             COALESCE(so.discount_rate, 0.0) as discount_rate,
             COALESCE(so.discount_amount, 0.0) as discount_amount,
             so.total_amount,
             so.final_invoice_id,
             inv.voucher_no as final_invoice_no,
+            (SELECT id FROM vouchers WHERE created_from_invoice_id = so.final_invoice_id AND voucher_type = 'receipt' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1) as final_payment_voucher_id,
+            (SELECT account_id FROM vouchers WHERE created_from_invoice_id = so.final_invoice_id AND voucher_type = 'receipt' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1) as final_payment_account_id,
             so.status,
             CASE
                 WHEN (
@@ -533,12 +580,15 @@ pub async fn get_service_order(
             COALESCE(emp.name, '') as technician_name,
             so.commission_type, so.commission_rate, so.commission_amount,
             so.estimated_cost, so.advance_amount, so.advance_voucher_id,
+            (SELECT account_id FROM vouchers WHERE id = so.advance_voucher_id AND deleted_at IS NULL LIMIT 1) as advance_payment_account_id,
             so.total_parts_cost, so.total_parts_billed, so.total_labour_cost,
             COALESCE(so.discount_rate, 0.0) as discount_rate,
             COALESCE(so.discount_amount, 0.0) as discount_amount,
             so.total_amount,
             so.final_invoice_id,
             inv.voucher_no as final_invoice_no,
+            (SELECT id FROM vouchers WHERE created_from_invoice_id = so.final_invoice_id AND voucher_type = 'receipt' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1) as final_payment_voucher_id,
+            (SELECT account_id FROM vouchers WHERE created_from_invoice_id = so.final_invoice_id AND voucher_type = 'receipt' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1) as final_payment_account_id,
             so.status,
             CASE
                 WHEN (
@@ -831,15 +881,15 @@ pub async fn update_service_order(
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
 
-    let row: Option<(String, Option<String>, String)> = sqlx::query_as(
-        "SELECT status, final_invoice_id, order_no FROM service_orders WHERE id = ? AND deleted_at IS NULL",
+    let row: Option<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT status, final_invoice_id, order_no, advance_voucher_id FROM service_orders WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(&id)
     .fetch_optional(&pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let (status, final_invoice_id, order_no) = match row {
+    let (status, final_invoice_id, order_no, advance_voucher_id) = match row {
         Some(r) => r,
         None => return Err("Service order not found".to_string()),
     };
@@ -1210,6 +1260,30 @@ pub async fn update_service_order(
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // Update payment account on linked advance receipt if requested
+    if let (Some(adv_v_id), Some(new_acc_id)) = (&advance_voucher_id, data.advance_payment_account_id.as_deref()) {
+        if !new_acc_id.trim().is_empty() {
+            update_receipt_payment_account(&mut tx, adv_v_id, new_acc_id).await?;
+        }
+    }
+
+    // Update payment account on linked final payment receipt if requested
+    if let (Some(inv_id), Some(new_acc_id)) = (&final_invoice_id, data.final_payment_account_id.as_deref()) {
+        if !new_acc_id.trim().is_empty() {
+            let final_receipt_id: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM vouchers WHERE created_from_invoice_id = ? AND voucher_type = 'receipt' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(inv_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+
+            if let Some(rec_id) = final_receipt_id {
+                update_receipt_payment_account(&mut tx, &rec_id, new_acc_id).await?;
+            }
         }
     }
 

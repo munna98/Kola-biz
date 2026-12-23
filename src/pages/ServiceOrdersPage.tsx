@@ -88,6 +88,7 @@ interface ServiceOrder {
     estimated_cost: number;
     advance_amount: number;
     advance_voucher_id?: string | null;
+    advance_payment_account_id?: string | null;
     total_parts_cost: number;
     total_parts_billed: number;
     total_labour_cost: number;
@@ -96,6 +97,8 @@ interface ServiceOrder {
     total_amount: number;
     final_invoice_id?: string | null;
     final_invoice_no?: string | null;
+    final_payment_voucher_id?: string | null;
+    final_payment_account_id?: string | null;
     status: string;
     payment_status: string;
     total_paid: number;
@@ -238,6 +241,8 @@ export default function ServiceOrdersPage() {
         collectAdvance: false,
         advanceAmount: 0,
         cashBankAccount: '',
+        advancePaymentAccountId: '',
+        finalPaymentAccountId: '',
     });
 
     const [formParts, setFormParts] = useState<{
@@ -562,6 +567,8 @@ export default function ServiceOrdersPage() {
             collectAdvance: false,
             advanceAmount: 0,
             cashBankAccount: paymentAccounts[0]?.id || '',
+            advancePaymentAccountId: '',
+            finalPaymentAccountId: '',
         });
         setFormParts([{
             productId: '',
@@ -643,6 +650,8 @@ export default function ServiceOrdersPage() {
             collectAdvance: false,
             advanceAmount: currentOrder.advance_amount || 0,
             cashBankAccount: paymentAccounts[0]?.id || '',
+            advancePaymentAccountId: currentOrder.advance_payment_account_id || '',
+            finalPaymentAccountId: currentOrder.final_payment_account_id || '',
         });
 
         const mappedParts = currentDetail.parts.map(p => ({
@@ -745,6 +754,8 @@ export default function ServiceOrdersPage() {
                 discount_amount: formDiscountAmount || 0,
                 advance_amount: formData.collectAdvance ? Number(formData.advanceAmount) || 0 : 0,
                 cash_bank_account_id: formData.collectAdvance ? formData.cashBankAccount : null,
+                advance_payment_account_id: mode === 'editing' ? (formData.advancePaymentAccountId || null) : null,
+                final_payment_account_id: mode === 'editing' ? (formData.finalPaymentAccountId || null) : null,
                 reference: formData.reference || null,
                 narration: null,
                 parts: formParts
@@ -2535,91 +2546,137 @@ export default function ServiceOrdersPage() {
                                 </div>
                             </div>
 
-                            {/* Advance payment */}
-                            <div className="p-3 bg-muted/30 rounded-lg border space-y-2">
-                                <div className="flex items-center gap-2">
-                                    <input
-                                        type="checkbox"
-                                        id="formAdvCheck"
-                                        checked={formData.collectAdvance}
-                                        onChange={e => {
-                                            const checked = e.target.checked;
-                                            setFormData(f => ({ ...f, collectAdvance: checked }));
-                                            if (checked) {
-                                                focusField('so-advance-amount');
-                                            }
-                                        }}
-                                        onKeyDown={e => {
-                                            if (e.key === 'Enter') {
-                                                e.preventDefault();
-                                                if (formData.collectAdvance) {
+                            {/* Advance / Recorded Payment Method */}
+                            {mode === 'new' ? (
+                                <div className="p-3 bg-muted/30 rounded-lg border space-y-2">
+                                    <div className="flex items-center gap-2">
+                                        <input
+                                            type="checkbox"
+                                            id="formAdvCheck"
+                                            checked={formData.collectAdvance}
+                                            onChange={e => {
+                                                const checked = e.target.checked;
+                                                setFormData(f => ({ ...f, collectAdvance: checked }));
+                                                if (checked) {
                                                     focusField('so-advance-amount');
-                                                } else {
-                                                    setActiveTab('parts');
-                                                    focusFirstPartRow();
                                                 }
-                                            }
-                                        }}
-                                        className="rounded border-gray-300"
-                                    />
-                                    <Label htmlFor="formAdvCheck" className="cursor-pointer font-medium text-xs">
-                                        Collect advance payment now
-                                    </Label>
-                                </div>
-
-                                {formData.collectAdvance && (
-                                    <div className="grid grid-cols-2 gap-3 pt-2">
-                                        <div>
-                                            <Label className="text-xs">Advance Amount (₹)</Label>
-                                            <Input
-                                                id="so-advance-amount"
-                                                type="number"
-                                                min={0}
-                                                className="h-8 text-xs font-mono"
-                                                value={formData.advanceAmount}
-                                                onChange={e => setFormData(f => ({ ...f, advanceAmount: Number(e.target.value) }))}
-                                                onFocus={e => e.target.select()}
-                                                onKeyDown={e => {
-                                                    if (e.key === 'Enter') {
-                                                        e.preventDefault();
-                                                        focusField('so-advance-account');
+                                            }}
+                                            onKeyDown={e => {
+                                                if (e.key === 'Enter') {
+                                                    e.preventDefault();
+                                                    if (formData.collectAdvance) {
+                                                        focusField('so-advance-amount');
+                                                    } else {
+                                                        setActiveTab('parts');
+                                                        focusFirstPartRow();
                                                     }
-                                                }}
-                                            />
-                                        </div>
-                                        <div>
-                                            <Label className="text-xs">Payment Ledger Account</Label>
-                                            <Select
-                                                value={formData.cashBankAccount}
-                                                onValueChange={v => {
-                                                    setFormData(f => ({ ...f, cashBankAccount: v }));
-                                                    setActiveTab('parts');
-                                                    focusFirstPartRow();
-                                                }}
-                                            >
-                                                <SelectTrigger
-                                                    id="so-advance-account"
-                                                    className="h-8 text-xs"
+                                                }
+                                            }}
+                                            className="rounded border-gray-300"
+                                        />
+                                        <Label htmlFor="formAdvCheck" className="cursor-pointer font-medium text-xs">
+                                            Collect advance payment now
+                                        </Label>
+                                    </div>
+
+                                    {formData.collectAdvance && (
+                                        <div className="grid grid-cols-2 gap-3 pt-2">
+                                            <div>
+                                                <Label className="text-xs">Advance Amount (₹)</Label>
+                                                <Input
+                                                    id="so-advance-amount"
+                                                    type="number"
+                                                    min={0}
+                                                    className="h-8 text-xs font-mono"
+                                                    value={formData.advanceAmount}
+                                                    onChange={e => setFormData(f => ({ ...f, advanceAmount: Number(e.target.value) }))}
+                                                    onFocus={e => e.target.select()}
                                                     onKeyDown={e => {
                                                         if (e.key === 'Enter') {
                                                             e.preventDefault();
-                                                            setActiveTab('parts');
-                                                            focusFirstPartRow();
+                                                            focusField('so-advance-account');
                                                         }
                                                     }}
+                                                />
+                                            </div>
+                                            <div>
+                                                <Label className="text-xs">Payment Ledger Account</Label>
+                                                <Select
+                                                    value={formData.cashBankAccount}
+                                                    onValueChange={v => {
+                                                        setFormData(f => ({ ...f, cashBankAccount: v }));
+                                                        setActiveTab('parts');
+                                                        focusFirstPartRow();
+                                                    }}
                                                 >
-                                                    <SelectValue placeholder="Select Cash / Bank" />
-                                                </SelectTrigger>
-                                                <SelectContent>
-                                                    {paymentAccounts.map(a => (
-                                                        <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>
-                                                    ))}
-                                                </SelectContent>
-                                            </Select>
+                                                    <SelectTrigger
+                                                        id="so-advance-account"
+                                                        className="h-8 text-xs"
+                                                        onKeyDown={e => {
+                                                            if (e.key === 'Enter') {
+                                                                e.preventDefault();
+                                                                setActiveTab('parts');
+                                                                focusFirstPartRow();
+                                                            }
+                                                        }}
+                                                    >
+                                                        <SelectValue placeholder="Select Cash / Bank" />
+                                                    </SelectTrigger>
+                                                    <SelectContent>
+                                                        {paymentAccounts.map(a => (
+                                                            <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>
+                                                        ))}
+                                                    </SelectContent>
+                                                </Select>
+                                            </div>
                                         </div>
+                                    )}
+                                </div>
+                            ) : (currentOrder?.advance_voucher_id || currentOrder?.final_payment_voucher_id) ? (
+                                <div className="p-3 bg-muted/30 rounded-lg border space-y-2">
+                                    <div className="text-xs font-medium text-foreground">Recorded Payment Method</div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                                        {currentOrder?.advance_voucher_id && (
+                                            <div>
+                                                <Label className="text-xs">
+                                                    Advance Payment Account ({money(currentOrder.advance_amount)})
+                                                </Label>
+                                                <Select
+                                                    value={formData.advancePaymentAccountId}
+                                                    onValueChange={v => setFormData(f => ({ ...f, advancePaymentAccountId: v }))}
+                                                >
+                                                    <SelectTrigger className="h-8 text-xs mt-1">
+                                                        <SelectValue placeholder="Select Cash / Bank" />
+                                                    </SelectTrigger>
+                                                    <SelectContent>
+                                                        {paymentAccounts.map(a => (
+                                                            <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>
+                                                        ))}
+                                                    </SelectContent>
+                                                </Select>
+                                            </div>
+                                        )}
+                                        {currentOrder?.final_payment_voucher_id && (
+                                            <div>
+                                                <Label className="text-xs">Final Payment Account</Label>
+                                                <Select
+                                                    value={formData.finalPaymentAccountId}
+                                                    onValueChange={v => setFormData(f => ({ ...f, finalPaymentAccountId: v }))}
+                                                >
+                                                    <SelectTrigger className="h-8 text-xs mt-1">
+                                                        <SelectValue placeholder="Select Cash / Bank" />
+                                                    </SelectTrigger>
+                                                    <SelectContent>
+                                                        {paymentAccounts.map(a => (
+                                                            <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>
+                                                        ))}
+                                                    </SelectContent>
+                                                </Select>
+                                            </div>
+                                        )}
                                     </div>
-                                )}
-                            </div>
+                                </div>
+                            ) : null}
                         </TabsContent>
 
                         {/* TAB 2: PARTS CONSUMED */}
