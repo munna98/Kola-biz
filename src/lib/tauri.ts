@@ -288,6 +288,7 @@ export interface Customer {
   gstin?: string;
   currency?: string;
   route_id?: string;
+  price_category_id?: string | null;
   is_active: number;
   created_at: string;
 }
@@ -325,6 +326,7 @@ export interface Supplier {
   gstin?: string;
   currency?: string;
   route_id?: string;
+  price_category_id?: string | null;
   is_active: number;
   created_at: string;
 }

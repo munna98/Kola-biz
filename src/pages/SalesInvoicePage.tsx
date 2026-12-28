@@ -72,10 +72,11 @@ import { usePrint } from '@/hooks/usePrint';
 import CustomerDialog from '@/components/dialogs/CustomerDialog';
 import ProductDialog from '@/components/dialogs/ProductDialog';
 import { Product, ProductGroup, ProductUnitConversion, Unit, Employee, GstTaxSlab, api , triggerManualSync } from '@/lib/tauri';
-import { buildProductUnitMap, getDefaultProductUnitId, getProductUnitRate } from '@/lib/product-units';
+import { buildProductUnitMap, getDefaultProductUnitId, getProductUnitConversion, getProductUnitRate } from '@/lib/product-units';
 import { calculateVoucherDiscounts } from '@/lib/voucher-discount';
 import { ShipToPopover, ShipToAddress } from '@/components/voucher/ShipToPopover';
 import { ExportDetailsPopover, ExportDetails } from '@/components/voucher/ExportDetailsPopover';
+import { PackingDetailsDialog, PackingItemDetail } from '@/components/voucher/PackingDetailsDialog';
 import { useCurrencyLabel, useMoney, useForexMoney } from '@/hooks/useMoney';
 import { useMultiCurrencyEnabled, useExportBusiness } from '@/hooks/useMultiCurrency';
 
@@ -217,6 +218,14 @@ export default function SalesInvoicePage() {
   const activeExportDetails = exportDetailsMap[salesState.activeTabId];
   const setActiveExportDetails = (details: ExportDetails | undefined) => {
     setExportDetailsMap(prev => ({ ...prev, [salesState.activeTabId]: details }));
+    dispatch(setSalesHasUnsavedChanges(true));
+  };
+
+  // Packing Details State
+  const [packingDetailsMap, setPackingDetailsMap] = useState<Record<string, PackingItemDetail[] | undefined>>({});
+  const activePackingDetails = packingDetailsMap[salesState.activeTabId];
+  const setActivePackingDetails = (details: PackingItemDetail[] | undefined) => {
+    setPackingDetailsMap(prev => ({ ...prev, [salesState.activeTabId]: details }));
     dispatch(setSalesHasUnsavedChanges(true));
   };
 
@@ -493,44 +502,50 @@ export default function SalesInvoicePage() {
     return fallbackRate;
   };
 
-  // Sync existing invoice items' rates whenever activePriceCategoryId changes
-  useEffect(() => {
+  // Sync existing invoice items' rates for a given price category
+  const syncItemRatesForCategory = async (priceCatId: string | null, isMountedCheck?: () => boolean) => {
     if (!voucherSettings?.enablePriceCategory) return;
     if (salesState.items.length === 0) return;
 
+    let changed = false;
+    const updatedItems = await Promise.all(
+      salesState.items.map(async (item) => {
+        if (item.item_type !== 'product' || !item.product_id) return item;
+        const newRate = await resolveProductRate(
+          String(item.product_id),
+          item.unit_id,
+          priceCatId
+        );
+        if (newRate !== item.rate) {
+          changed = true;
+          return { ...item, rate: newRate };
+        }
+        return item;
+      })
+    );
+
+    if ((!isMountedCheck || isMountedCheck()) && changed) {
+      updatedItems.forEach((item, index) => {
+        if (item.rate !== salesState.items[index]?.rate) {
+          dispatch(updateSalesItem({ index, data: { rate: item.rate } }));
+        }
+      });
+      updateTotalsWithItems(updatedItems);
+    }
+  };
+
+  // Sync existing invoice items' rates whenever activePriceCategoryId changes (new vouchers only,
+  // so already-saved vouchers preserve their stored rates when viewed or edited)
+  useEffect(() => {
+    if (!voucherSettings?.enablePriceCategory) return;
+    if (salesState.mode !== 'new' || salesState.loading) return;
+    if (salesState.items.length === 0) return;
+
     let isMounted = true;
-    const syncItemRates = async () => {
-      let changed = false;
-      const updatedItems = await Promise.all(
-        salesState.items.map(async (item) => {
-          if (item.item_type !== 'product' || !item.product_id) return item;
-          const newRate = await resolveProductRate(
-            String(item.product_id),
-            item.unit_id,
-            activePriceCategoryId
-          );
-          if (newRate !== item.rate) {
-            changed = true;
-            return { ...item, rate: newRate };
-          }
-          return item;
-        })
-      );
-
-      if (isMounted && changed) {
-        updatedItems.forEach((item, index) => {
-          if (item.rate !== salesState.items[index]?.rate) {
-            dispatch(updateSalesItem({ index, data: { rate: item.rate } }));
-          }
-        });
-        updateTotalsWithItems(updatedItems);
-      }
-    };
-
-    syncItemRates();
+    syncItemRatesForCategory(activePriceCategoryId, () => isMounted);
 
     return () => { isMounted = false; };
-  }, [activePriceCategoryId, voucherSettings?.enablePriceCategory, products, productUnitsByProduct]);
+  }, [activePriceCategoryId, voucherSettings?.enablePriceCategory, salesState.mode, salesState.loading, products, productUnitsByProduct]);
 
   // Default Party Selection Effect
   useEffect(() => {
@@ -986,6 +1001,7 @@ export default function SalesInvoicePage() {
             return_items: buildSalesReturnDraftPayload(),
             ship_to: activeShipTo,
             export_details: activeExportDetails,
+            packing_details: activePackingDetails,
           },
         });
         toast.success('Sales invoice updated successfully');
@@ -1048,6 +1064,7 @@ export default function SalesInvoicePage() {
             return_items: buildSalesReturnDraftPayload(),
             ship_to: activeShipTo,
             export_details: activeExportDetails,
+            packing_details: activePackingDetails,
           },
         });
         toast.success('Sales invoice created successfully');
@@ -1272,14 +1289,21 @@ export default function SalesInvoicePage() {
           } else {
             setExportDetailsMap(prev => ({ ...prev, [id]: undefined }));
           }
+          if (meta.packing_details) {
+            setPackingDetailsMap(prev => ({ ...prev, [id]: meta.packing_details }));
+          } else {
+            setPackingDetailsMap(prev => ({ ...prev, [id]: undefined }));
+          }
         } catch (e) {
           console.error("Failed to parse metadata", e);
           setShipToMap(prev => ({ ...prev, [id]: undefined }));
           setExportDetailsMap(prev => ({ ...prev, [id]: undefined }));
+          setPackingDetailsMap(prev => ({ ...prev, [id]: undefined }));
         }
       } else {
         setShipToMap(prev => ({ ...prev, [id]: undefined }));
         setExportDetailsMap(prev => ({ ...prev, [id]: undefined }));
+        setPackingDetailsMap(prev => ({ ...prev, [id]: undefined }));
       }
 
       // Populate Items
@@ -1904,7 +1928,7 @@ export default function SalesInvoicePage() {
             <div className="flex flex-wrap lg:flex-nowrap items-end gap-3 w-full">
               {/* Customer */}
               <div ref={customerRef} className="flex-[3] min-w-[320px] flex gap-2 items-end">
-                <div className="flex-1">
+                <div className="flex-1 min-w-0">
                   <Label className="text-xs font-medium mb-1 block">
                     Party *
                   </Label>
@@ -2004,15 +2028,40 @@ export default function SalesInvoicePage() {
                     partyId={salesState.form.customer_id ? String(salesState.form.customer_id) : undefined}
                   />
                 )}
+                {isExportBusinessType && (
+                  <PackingDetailsDialog
+                    items={salesState.items.map(it => {
+                      const conv = it.product_id
+                        ? getProductUnitConversion(productUnitsByProduct[String(it.product_id)], it.unit_id)
+                        : undefined;
+                      return {
+                        product_id: it.product_id,
+                        description: it.description,
+                        initial_quantity: it.initial_quantity,
+                        unit_name: units.find(u => u.id === it.unit_id)?.symbol,
+                        factor_to_base: conv?.factor_to_base ?? null,
+                      };
+                    })}
+                    packingDetails={activePackingDetails}
+                    onChange={setActivePackingDetails}
+                    disabled={isReadOnly || !salesState.form.customer_id}
+                  />
+                )}
               </div>
 
               {/* Price Category dropdown — only when feature is enabled */}
               {voucherSettings?.enablePriceCategory && priceCategories.length > 0 && (
-                <div className="w-44 shrink-0">
+                <div className="w-36 shrink-0">
                   <Label className="text-xs font-medium mb-1 block">Price Category</Label>
                   <Select
                     value={activePriceCategoryId || '__none__'}
-                    onValueChange={v => setActivePriceCategoryId(v === '__none__' ? null : v)}
+                    onValueChange={v => {
+                      const nextCatId = v === '__none__' ? null : v;
+                      setActivePriceCategoryId(nextCatId);
+                      if (salesState.mode === 'editing') {
+                        syncItemRatesForCategory(nextCatId);
+                      }
+                    }}
                     disabled={isReadOnly}
                   >
                     <SelectTrigger className="h-8 text-sm w-full">

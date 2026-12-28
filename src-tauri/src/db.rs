@@ -1752,6 +1752,7 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Er
             auto_print INTEGER DEFAULT 0,
             copies INTEGER DEFAULT 1,
             is_default INTEGER DEFAULT 0,
+            include_in_print INTEGER DEFAULT 0,
             is_active INTEGER DEFAULT 1,
             letterhead_data TEXT,
             use_letterhead INTEGER DEFAULT 0,
@@ -1781,6 +1782,10 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), Box<dyn std::error::Er
             .await;
     let _ =
         sqlx::query("ALTER TABLE invoice_templates ADD COLUMN show_freight_charge INTEGER DEFAULT 1")
+            .execute(pool)
+            .await;
+    let _ =
+        sqlx::query("ALTER TABLE invoice_templates ADD COLUMN include_in_print INTEGER DEFAULT 0")
             .execute(pool)
             .await;
 

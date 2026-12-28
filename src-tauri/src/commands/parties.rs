@@ -62,6 +62,7 @@ pub struct Customer {
     pub deleted_at: Option<String>,
     pub created_at: String,
     pub route_id: Option<String>,
+    pub price_category_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -86,7 +87,9 @@ pub struct CreateCustomer {
 pub async fn get_customers(registry: State<'_, Arc<DbRegistry>>) -> Result<Vec<Customer>, String> {
     let pool = registry.active_pool().await?;
     sqlx::query_as::<_, Customer>(
-        "SELECT id, code, name, email, phone, address_line_1, address_line_2, address_line_3, city, state, postal_code, country, gstin, currency, is_active, deleted_at, created_at, route_id FROM customers WHERE deleted_at IS NULL ORDER BY name ASC",
+        "SELECT c.id, c.code, c.name, c.email, c.phone, c.address_line_1, c.address_line_2, c.address_line_3, c.city, c.state, c.postal_code, c.country, c.gstin, c.currency, c.is_active, c.deleted_at, c.created_at, c.route_id,
+         (SELECT coa.price_category_id FROM chart_of_accounts coa WHERE coa.party_id = c.id AND LOWER(COALESCE(coa.party_type, 'customer')) = 'customer' LIMIT 1) AS price_category_id
+         FROM customers c WHERE c.deleted_at IS NULL ORDER BY c.name ASC",
     )
     .fetch_all(&pool)
     .await
@@ -99,7 +102,11 @@ pub async fn get_customer(
     id: String,
 ) -> Result<Customer, String> {
     let pool = registry.active_pool().await?;
-    sqlx::query_as::<_, Customer>("SELECT id, code, name, email, phone, address_line_1, address_line_2, address_line_3, city, state, postal_code, country, gstin, currency, is_active, deleted_at, created_at, route_id FROM customers WHERE id = ?")
+    sqlx::query_as::<_, Customer>(
+        "SELECT c.id, c.code, c.name, c.email, c.phone, c.address_line_1, c.address_line_2, c.address_line_3, c.city, c.state, c.postal_code, c.country, c.gstin, c.currency, c.is_active, c.deleted_at, c.created_at, c.route_id,
+         (SELECT coa.price_category_id FROM chart_of_accounts coa WHERE coa.party_id = c.id AND LOWER(COALESCE(coa.party_type, 'customer')) = 'customer' LIMIT 1) AS price_category_id
+         FROM customers c WHERE c.id = ?",
+    )
         .bind(id)
         .fetch_one(&pool)
         .await
@@ -182,7 +189,11 @@ pub async fn create_customer(
 
     tx.commit().await.map_err(|e| e.to_string())?;
 
-    sqlx::query_as::<_, Customer>("SELECT id, code, name, email, phone, address_line_1, address_line_2, address_line_3, city, state, postal_code, country, gstin, currency, is_active, deleted_at, created_at, route_id FROM customers WHERE id = ?")
+    sqlx::query_as::<_, Customer>(
+        "SELECT c.id, c.code, c.name, c.email, c.phone, c.address_line_1, c.address_line_2, c.address_line_3, c.city, c.state, c.postal_code, c.country, c.gstin, c.currency, c.is_active, c.deleted_at, c.created_at, c.route_id,
+         (SELECT coa.price_category_id FROM chart_of_accounts coa WHERE coa.party_id = c.id AND LOWER(COALESCE(coa.party_type, 'customer')) = 'customer' LIMIT 1) AS price_category_id
+         FROM customers c WHERE c.id = ?",
+    )
         .bind(id)
         .fetch_one(&pool)
         .await
@@ -373,7 +384,9 @@ pub async fn get_deleted_customers(
 ) -> Result<Vec<Customer>, String> {
     let pool = registry.active_pool().await?;
     sqlx::query_as::<_, Customer>(
-        "SELECT id, code, name, email, phone, address_line_1, address_line_2, address_line_3, city, state, postal_code, country, gstin, currency, is_active, deleted_at, created_at, route_id FROM customers WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC",
+        "SELECT c.id, c.code, c.name, c.email, c.phone, c.address_line_1, c.address_line_2, c.address_line_3, c.city, c.state, c.postal_code, c.country, c.gstin, c.currency, c.is_active, c.deleted_at, c.created_at, c.route_id,
+         (SELECT coa.price_category_id FROM chart_of_accounts coa WHERE coa.party_id = c.id AND LOWER(COALESCE(coa.party_type, 'customer')) = 'customer' LIMIT 1) AS price_category_id
+         FROM customers c WHERE c.deleted_at IS NOT NULL ORDER BY c.deleted_at DESC",
     )
     .fetch_all(&pool)
     .await
@@ -487,6 +500,7 @@ pub struct Supplier {
     pub deleted_at: Option<String>,
     pub created_at: String,
     pub route_id: Option<String>,
+    pub price_category_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -544,7 +558,11 @@ pub(crate) async fn get_customer_with_pool(
     pool: &SqlitePool,
     id: &str,
 ) -> Result<Customer, String> {
-    sqlx::query_as::<_, Customer>("SELECT id, code, name, email, phone, address_line_1, address_line_2, address_line_3, city, state, postal_code, country, gstin, currency, is_active, deleted_at, created_at, route_id FROM customers WHERE id = ?")
+    sqlx::query_as::<_, Customer>(
+        "SELECT c.id, c.code, c.name, c.email, c.phone, c.address_line_1, c.address_line_2, c.address_line_3, c.city, c.state, c.postal_code, c.country, c.gstin, c.currency, c.is_active, c.deleted_at, c.created_at, c.route_id,
+         (SELECT coa.price_category_id FROM chart_of_accounts coa WHERE coa.party_id = c.id AND LOWER(COALESCE(coa.party_type, 'customer')) = 'customer' LIMIT 1) AS price_category_id
+         FROM customers c WHERE c.id = ?",
+    )
         .bind(id)
         .fetch_one(pool)
         .await
@@ -980,7 +998,7 @@ pub async fn set_customer_price_category(
     sqlx::query(
         "UPDATE chart_of_accounts
          SET price_category_id = ?, updated_at = CURRENT_TIMESTAMP
-         WHERE party_id = ? AND party_type = 'customer'",
+         WHERE party_id = ? AND LOWER(COALESCE(party_type, 'customer')) = 'customer'",
     )
     .bind(&price_category_id)
     .bind(&customer_id)

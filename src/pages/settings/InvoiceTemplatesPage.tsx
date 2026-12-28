@@ -42,6 +42,7 @@ interface InvoiceTemplate {
     template_format: string;
     design_mode: string | null;
     is_default: number;
+    include_in_print?: number;
     // Features
     show_logo: number;
     show_company_address: number;
@@ -171,6 +172,23 @@ export function InvoiceTemplatesPage() {
             toast.success('Default template updated');
         } catch (error) {
             toast.error('Failed to set default template');
+        }
+    };
+
+    const handleToggleIncludeInPrint = async (templateId: number, include: boolean) => {
+        try {
+            await invoke('set_template_include_in_print', {
+                templateId: String(templateId),
+                include,
+            });
+            setTemplates((prev) =>
+                prev.map((t) =>
+                    t.id === templateId ? { ...t, include_in_print: include ? 1 : 0 } : t
+                )
+            );
+            toast.success(include ? 'Template added to print bundle' : 'Template removed from print bundle');
+        } catch (error) {
+            toast.error('Failed to update print inclusion');
         }
     };
 
@@ -359,6 +377,12 @@ export function InvoiceTemplatesPage() {
                                                         Default
                                                     </Badge>
                                                 )}
+                                                {template.is_default === 0 && template.include_in_print === 1 && (
+                                                    <Badge variant="secondary" className="gap-1 text-[10px] h-5">
+                                                        <IconPrinter size={10} />
+                                                        Also Printed
+                                                    </Badge>
+                                                )}
                                             </div>
 
                                             <div className="flex gap-2 mt-3">
@@ -407,6 +431,20 @@ export function InvoiceTemplatesPage() {
 
                                         {/* Features Toggles */}
                                         <div className="p-3 bg-muted/30 space-y-2">
+                                            {template.is_default === 0 && (
+                                                <div className="flex items-center justify-between pb-2 mb-2 border-b">
+                                                    <Label htmlFor={`${template.id}-include-print`} className="text-xs font-medium cursor-pointer">
+                                                        Also print with default
+                                                    </Label>
+                                                    <Switch
+                                                        id={`${template.id}-include-print`}
+                                                        checked={template.include_in_print === 1}
+                                                        onCheckedChange={(checked) =>
+                                                            handleToggleIncludeInPrint(template.id, checked)
+                                                        }
+                                                    />
+                                                </div>
+                                            )}
                                             <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wider mb-2">
                                                 Display Options
                                             </p>

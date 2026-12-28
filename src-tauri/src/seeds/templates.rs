@@ -29,6 +29,9 @@ const DELIVERY_NOTE_CSS: &str = include_str!("../../resources/templates/delivery
 const EXPORT_INVOICE_HTML: &str = include_str!("../../resources/templates/export_invoice.html");
 const EXPORT_INVOICE_CSS: &str = include_str!("../../resources/templates/export_invoice.css");
 
+const PACKING_SLIP_EXPORT_HTML: &str = include_str!("../../resources/templates/packing_slip_export.html");
+const PACKING_SLIP_EXPORT_CSS: &str = include_str!("../../resources/templates/packing_slip_export.css");
+
 fn split_template(html: &str) -> (String, String, String) {
     let sections: Vec<&str> = html.split("<!-- [").collect();
     let mut header = String::new();
@@ -458,6 +461,44 @@ pub async fn seed_handlebars_templates(
         .bind(&exp_b)
         .bind(&exp_f)
         .bind(EXPORT_INVOICE_CSS)
+        .execute(pool)
+        .await?;
+
+    // ==================== PACKING SLIP (EXPORT) TEMPLATE ====================
+
+    let (pkg_h, pkg_b, pkg_f) = split_template(PACKING_SLIP_EXPORT_HTML);
+
+    // Sales — Packing Slip (Export)
+    sqlx::query(
+        "INSERT OR IGNORE INTO invoice_templates (
+            id, template_number, name, description, voucher_type, template_format, design_mode,
+            header_html, body_html, footer_html, styles_css,
+            show_gstin, show_item_hsn, is_default
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind("TPL-SI-PKG-001")
+    .bind("Packing Slip (Export)")
+    .bind("Export Packing Slip with package no, size, units/carton, total weight and net weight")
+    .bind("sales_invoice")
+    .bind("a4_portrait")
+    .bind("standard")
+    .bind(&pkg_h)
+    .bind(&pkg_b)
+    .bind(&pkg_f)
+    .bind(PACKING_SLIP_EXPORT_CSS)
+    .bind(1) // show_gstin
+    .bind(0) // show_item_hsn
+    .bind(0) // not default
+    .execute(pool)
+    .await?;
+
+    // Refresh Packing Slip template on startup (unless user has customised via designer)
+    sqlx::query("UPDATE invoice_templates SET header_html = ?, body_html = ?, footer_html = ?, styles_css = ?, layout_config = NULL WHERE template_number = 'TPL-SI-PKG-001' AND design_mode != 'designer'")
+        .bind(&pkg_h)
+        .bind(&pkg_b)
+        .bind(&pkg_f)
+        .bind(PACKING_SLIP_EXPORT_CSS)
         .execute(pool)
         .await?;
 

@@ -70,6 +70,7 @@ import ServiceOrdersPage from './pages/ServiceOrdersPage';
 import TechnicianCommissionReportPage from './pages/reports/TechnicianCommissionReportPage';
 import FeaturesSettingsPage from './pages/settings/FeaturesSettingsPage';
 import ExitConfirmDialog from './components/dialogs/ExitConfirmDialog';
+import { PrintDesignPickerHost } from './components/dialogs/PrintDesignPickerDialog';
 import { IconLock } from '@tabler/icons-react';
 
 function AccessDenied({ section }: { section: string }) {
@@ -338,6 +339,7 @@ export default function App() {
                     <LicenseGuard>
                         <AppContent />
                         <ExitConfirmDialog />
+                        <PrintDesignPickerHost />
                         <Toaster />
                     </LicenseGuard>
                 </LicenseProvider>

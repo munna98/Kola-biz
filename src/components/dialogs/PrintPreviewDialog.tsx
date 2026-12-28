@@ -11,6 +11,7 @@ import { IconPrinter, IconBarcode } from '@tabler/icons-react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import BarcodeLabelDialog from './BarcodeLabelDialog';
+import { combineRenderedBundle, RenderedTemplateItem } from '@/lib/printBundle';
 
 interface PrintPreviewDialogProps {
     open: boolean;
@@ -18,6 +19,7 @@ interface PrintPreviewDialogProps {
     voucherId?: string;
     voucherType: string;
     templateId?: number;
+    templateIds?: string[];
     title?: string;
 }
 
@@ -38,9 +40,12 @@ export function PrintPreviewDialog({
     voucherId,
     voucherType,
     templateId,
+    templateIds,
     title = 'Print Preview',
 }: PrintPreviewDialogProps) {
     const [content, setContent] = useState<string>('');
+    const [bundleItems, setBundleItems] = useState<RenderedTemplateItem[]>([]);
+    const [selectedDocIndex, setSelectedDocIndex] = useState<'all' | number>('all');
     const [loading, setLoading] = useState(false);
     const [isPrinting, setIsPrinting] = useState(false);
     const [enableBarcode, setEnableBarcode] = useState(false);
@@ -57,17 +62,30 @@ export function PrintPreviewDialog({
                 loadInvoiceItems();
             }
         }
-    }, [open, voucherId, voucherType, templateId]);
+    }, [open, voucherId, voucherType, templateId, templateIds]);
 
     const loadContent = async () => {
         try {
             setLoading(true);
-            const html = await invoke<string>('render_invoice', {
-                voucherId,
-                voucherType,
-                templateId: templateId || null,
-            });
-            setContent(html);
+            if (templateId) {
+                const html = await invoke<string>('render_invoice', {
+                    voucherId,
+                    voucherType,
+                    templateId: String(templateId),
+                });
+                setBundleItems([]);
+                setSelectedDocIndex('all');
+                setContent(html);
+            } else {
+                const bundle = await invoke<RenderedTemplateItem[]>('render_invoice_bundle', {
+                    voucherId,
+                    voucherType,
+                    templateIds: templateIds && templateIds.length > 0 ? templateIds : null,
+                });
+                setBundleItems(bundle);
+                setSelectedDocIndex('all');
+                setContent(combineRenderedBundle(bundle));
+            }
         } catch (error) {
             console.error('Failed to render preview:', error);
             toast.error('Failed to load preview');
@@ -164,6 +182,37 @@ export function PrintPreviewDialog({
                             <DialogTitle>{title}</DialogTitle>
                             <DialogDescription className="hidden">Preview of the document before printing</DialogDescription>
                         </div>
+                        {bundleItems.length > 1 && (
+                            <div className="flex items-center gap-1 bg-muted p-1 rounded-md">
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    variant={selectedDocIndex === 'all' ? 'default' : 'ghost'}
+                                    className="h-7 px-2.5 text-xs"
+                                    onClick={() => {
+                                        setSelectedDocIndex('all');
+                                        setContent(combineRenderedBundle(bundleItems));
+                                    }}
+                                >
+                                    All ({bundleItems.length})
+                                </Button>
+                                {bundleItems.map((item, idx) => (
+                                    <Button
+                                        key={item.template_id}
+                                        type="button"
+                                        size="sm"
+                                        variant={selectedDocIndex === idx ? 'default' : 'ghost'}
+                                        className="h-7 px-2.5 text-xs"
+                                        onClick={() => {
+                                            setSelectedDocIndex(idx);
+                                            setContent(item.html);
+                                        }}
+                                    >
+                                        {item.template_name}
+                                    </Button>
+                                ))}
+                            </div>
+                        )}
                         <div className="flex items-center gap-2">
                             {enableBarcode && (voucherType === 'purchase_invoice' || voucherType === 'opening_stock') && invoiceItems.length > 0 && (
                                 <Button

@@ -1705,6 +1705,17 @@ pub struct ExportDetails {
     pub final_destination: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct PackingItemDetail {
+    pub item_index: Option<usize>,
+    pub product_id: Option<String>,
+    pub package_no: Option<String>,
+    pub package_size: Option<String>,
+    pub units_per_carton: Option<String>,
+    pub total_weight: Option<String>,
+    pub net_weight: Option<String>,
+}
+
 // ============= SALES INVOICE =============
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
 pub struct SalesInvoice {
@@ -1839,6 +1850,8 @@ pub struct CreateSalesInvoice {
     pub ship_to: Option<ShipToAddress>,
     #[serde(default)]
     pub export_details: Option<ExportDetails>,
+    #[serde(default)]
+    pub packing_details: Option<Vec<PackingItemDetail>>,
 }
 
 #[tauri::command]
@@ -2192,6 +2205,7 @@ pub async fn create_sales_invoice(
     let metadata_obj = serde_json::json!({
         "ship_to": invoice.ship_to,
         "export_details": invoice.export_details,
+        "packing_details": invoice.packing_details,
     });
     let metadata_json = metadata_obj.to_string();
 
@@ -2662,6 +2676,7 @@ pub async fn update_sales_invoice(
     let metadata_obj = serde_json::json!({
         "ship_to": invoice.ship_to,
         "export_details": invoice.export_details,
+        "packing_details": invoice.packing_details,
     });
     let metadata_json = metadata_obj.to_string();
 

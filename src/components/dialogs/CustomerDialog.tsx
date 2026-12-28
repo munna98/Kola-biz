@@ -87,7 +87,7 @@ export default function CustomerDialog({ open, onOpenChange, customerToEdit, onS
                 currency: customerToEdit.currency || '',
                 route_id: customerToEdit.route_id || '',
             });
-            setSelectedPriceCategoryId((customerToEdit as any).price_category_id || '');
+            setSelectedPriceCategoryId(customerToEdit.price_category_id || '');
         } else {
             setForm({ ...EMPTY_FORM, name: initialName });
             setSelectedPriceCategoryId('');
@@ -123,7 +123,7 @@ export default function CustomerDialog({ open, onOpenChange, customerToEdit, onS
                 await invoke('set_customer_price_category', {
                     customerId: customerToEdit.id,
                     priceCategoryId: selectedPriceCategoryId || null,
-                }).catch(console.error);
+                });
                 toast.success('Customer updated successfully');
                 onOpenChange(false);
             } else {

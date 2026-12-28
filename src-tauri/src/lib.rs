@@ -308,8 +308,11 @@ pub fn run() {
             get_currencies,
             // Invoice Templates
             render_invoice,
+            render_invoice_bundle,
             get_invoice_templates,
+            get_print_templates_for_voucher,
             set_default_template,
+            set_template_include_in_print,
             update_template_settings,
             get_designer_template,
             save_designer_template,

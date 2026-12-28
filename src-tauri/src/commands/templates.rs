@@ -59,6 +59,7 @@ pub struct InvoiceTemplate {
 
     // Status
     pub is_default: Option<i64>,
+    pub include_in_print: Option<i64>,
     pub is_active: Option<i64>,
     // Letterhead Settings
     pub letterhead_data: Option<String>,
@@ -88,6 +89,127 @@ pub async fn get_invoice_templates(
     .fetch_all(&pool)
     .await
     .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RenderedTemplateItem {
+    pub template_id: String,
+    pub template_name: String,
+    pub template_format: String,
+    pub html: String,
+}
+
+#[tauri::command]
+pub async fn set_template_include_in_print(
+    registry: State<'_, Arc<DbRegistry>>,
+    template_id: String,
+    include: bool,
+) -> Result<String, String> {
+    let pool = registry.active_pool().await?;
+    let val: i64 = if include { 1 } else { 0 };
+    sqlx::query("UPDATE invoice_templates SET include_in_print = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .bind(val)
+        .bind(&template_id)
+        .execute(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok("Updated template print inclusion".to_string())
+}
+
+#[tauri::command]
+pub async fn get_print_templates_for_voucher(
+    registry: State<'_, Arc<DbRegistry>>,
+    voucher_type: String,
+) -> Result<Vec<InvoiceTemplate>, String> {
+    let pool = registry.active_pool().await?;
+    let mut templates = sqlx::query_as::<_, InvoiceTemplate>(
+        "SELECT * FROM invoice_templates WHERE voucher_type = ? AND is_active = 1 AND (is_default = 1 OR include_in_print = 1) ORDER BY is_default DESC, name ASC",
+    )
+    .bind(&voucher_type)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if templates.is_empty() {
+        if let Some(fallback) = get_template_by_voucher_type(&pool, voucher_type).await? {
+            templates.push(fallback);
+        }
+    }
+    Ok(templates)
+}
+
+#[tauri::command]
+pub async fn render_invoice_bundle(
+    registry: State<'_, Arc<DbRegistry>>,
+    voucher_id: String,
+    voucher_type: String,
+    template_ids: Option<Vec<String>>,
+) -> Result<Vec<RenderedTemplateItem>, String> {
+    let pool = registry.active_pool().await?;
+    let templates: Vec<InvoiceTemplate> = if let Some(ids) = template_ids.filter(|v| !v.is_empty()) {
+        let mut list = Vec::new();
+        for tid in ids {
+            if let Ok(t) = sqlx::query_as::<_, InvoiceTemplate>(
+                "SELECT * FROM invoice_templates WHERE id = ? AND is_active = 1",
+            )
+            .bind(&tid)
+            .fetch_one(&pool)
+            .await
+            {
+                list.push(t);
+            }
+        }
+        list
+    } else {
+        let mut list = sqlx::query_as::<_, InvoiceTemplate>(
+            "SELECT * FROM invoice_templates WHERE voucher_type = ? AND is_active = 1 AND (is_default = 1 OR include_in_print = 1) ORDER BY is_default DESC, name ASC",
+        )
+        .bind(&voucher_type)
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if list.is_empty() {
+            if let Some(fallback) = get_template_by_voucher_type(&pool, voucher_type.clone()).await? {
+                list.push(fallback);
+            }
+        }
+        list
+    };
+
+    if templates.is_empty() {
+        return Err("No template found for voucher type".to_string());
+    }
+
+    let company = crate::commands::company::get_company_profile_with_pool(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let voucher_data = match voucher_type.as_str() {
+        "purchase_invoice" => get_purchase_invoice_data(&pool, voucher_id).await?,
+        "sales_invoice" | "co_invoice" => get_sales_invoice_data(&pool, voucher_id).await?,
+        "sales_quotation" => get_sales_quotation_data(&pool, voucher_id).await?,
+        "delivery_note" => get_delivery_note_data(&pool, voucher_id).await?,
+        "sales_return" => get_sales_return_data(&pool, voucher_id).await?,
+        "purchase_return" => get_purchase_return_data(&pool, voucher_id).await?,
+        "payment" => get_payment_data(&pool, voucher_id).await?,
+        "receipt" => get_receipt_data(&pool, voucher_id).await?,
+        _ => return Err("Unsupported voucher type".to_string()),
+    };
+
+    let mut rendered = Vec::with_capacity(templates.len());
+    for raw_tpl in templates {
+        let template = normalize_template_quantity_formatting(raw_tpl);
+        let mut engine = TEMPLATE_ENGINE.lock().map_err(|e| e.to_string())?;
+        let html = engine.render_invoice(&template, &company, voucher_data.clone())?;
+        rendered.push(RenderedTemplateItem {
+            template_id: template.id,
+            template_name: template.name,
+            template_format: template.template_format,
+            html,
+        });
+    }
+
+    Ok(rendered)
 }
 
 #[tauri::command]
@@ -764,6 +886,11 @@ pub async fn reset_template_to_default(
             let css = include_str!("../../resources/templates/export_invoice.css");
             (html.to_string(), css.to_string())
         }
+        "TPL-SI-PKG-001" => {
+            let html = include_str!("../../resources/templates/packing_slip_export.html");
+            let css = include_str!("../../resources/templates/packing_slip_export.css");
+            (html.to_string(), css.to_string())
+        }
         "TPL-RC-002" => {
             let html = include_str!("../../resources/templates/thermal_receipt.html");
             let css = include_str!("../../resources/templates/thermal_80mm.css");
@@ -1166,6 +1293,12 @@ async fn get_purchase_invoice_data(
                 Some(&party_state),
             );
             inject_gst_context(obj, &pool, &id, &formatted_items, inter_state).await;
+
+            // ======= Packing Slip Totals =======
+            let (total_gross_wt, total_net_wt) = compute_packing_weight_totals(&formatted_items);
+            obj.insert("total_units_per_carton_display".to_string(), json!(""));
+            obj.insert("total_gross_weight_display".to_string(), json!(total_gross_wt));
+            obj.insert("total_net_weight_display".to_string(), json!(total_net_wt));
         }
         Ok(invoice_val)
     } else {
@@ -1316,6 +1449,22 @@ async fn get_sales_invoice_data(
         .map(|(iid, hsn, unit)| (iid, (hsn.unwrap_or_default(), unit.unwrap_or_default())))
         .collect();
 
+    let item_factors: Vec<(String, Option<f64>)> = sqlx::query_as(
+        "SELECT vi.id, puc.factor_to_base
+         FROM voucher_items vi
+         LEFT JOIN product_unit_conversions puc ON puc.product_id = vi.product_id AND puc.unit_id = vi.unit_id
+         WHERE vi.voucher_id = ?",
+    )
+    .bind(&id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let factor_map: std::collections::HashMap<String, f64> = item_factors
+        .into_iter()
+        .filter_map(|(iid, f)| f.map(|val| (iid, val)))
+        .collect();
+
     let export_details_obj = extract_export_details(&invoice.metadata);
     let origin_country = export_details_obj.as_ref()
         .and_then(|exp| exp.get("country_of_origin"))
@@ -1324,12 +1473,34 @@ async fn get_sales_invoice_data(
         .unwrap_or("India")
         .to_string();
 
+    let packing_details = extract_packing_details(&invoice.metadata);
+
     // Format items with calculated fields for template
     let formatted_items: Vec<serde_json::Value> = items
         .into_iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(idx, item)| {
             let mut item_val = serde_json::to_value(&item).unwrap_or(json!({}));
             if let Some(obj) = item_val.as_object_mut() {
+                let pkg = find_packing_detail(&packing_details, idx, item.product_id.as_deref());
+                let factor_to_base = factor_map.get(&item.id).copied();
+                let pkg_units = pkg.as_ref().and_then(|p| p.get("units_per_carton")).and_then(|v| v.as_str()).unwrap_or("");
+                let units_per_carton_val = if !pkg_units.trim().is_empty() {
+                    pkg_units.to_string()
+                } else if let Some(f) = factor_to_base {
+                    if (f - f.round()).abs() < 1e-6 {
+                        format!("{}", f.round() as i64)
+                    } else {
+                        format!("{}", f)
+                    }
+                } else {
+                    String::new()
+                };
+                obj.insert("package_no".to_string(), json!(pkg.as_ref().and_then(|p| p.get("package_no")).and_then(|v| v.as_str()).unwrap_or("")));
+                obj.insert("package_size".to_string(), json!(pkg.as_ref().and_then(|p| p.get("package_size")).and_then(|v| v.as_str()).unwrap_or("")));
+                obj.insert("units_per_carton".to_string(), json!(units_per_carton_val));
+                obj.insert("total_weight".to_string(), json!(pkg.as_ref().and_then(|p| p.get("total_weight")).and_then(|v| v.as_str()).unwrap_or("")));
+                obj.insert("net_weight".to_string(), json!(pkg.as_ref().and_then(|p| p.get("net_weight")).and_then(|v| v.as_str()).unwrap_or("")));
                 obj.insert("country_of_origin".to_string(), json!(origin_country));
                 let resolved_name = item.product_name.as_deref()
                     .filter(|s| !s.trim().is_empty())
@@ -1653,6 +1824,12 @@ async fn get_sales_invoice_data(
                 Some(&party_state),
             );
             inject_gst_context(obj, &pool, &id, &formatted_items, inter_state).await;
+
+            // ======= Packing Slip Totals =======
+            let (total_gross_wt, total_net_wt) = compute_packing_weight_totals(&formatted_items);
+            obj.insert("total_units_per_carton_display".to_string(), json!(""));
+            obj.insert("total_gross_weight_display".to_string(), json!(total_gross_wt));
+            obj.insert("total_net_weight_display".to_string(), json!(total_net_wt));
         }
         Ok(invoice_val)
     } else {
@@ -1992,6 +2169,12 @@ async fn get_sales_quotation_data(
                 Some(&party_state),
             );
             inject_gst_context(obj, &pool, &id, &formatted_items, inter_state).await;
+
+            // ======= Packing Slip Totals =======
+            let (total_gross_wt, total_net_wt) = compute_packing_weight_totals(&formatted_items);
+            obj.insert("total_units_per_carton_display".to_string(), json!(""));
+            obj.insert("total_gross_weight_display".to_string(), json!(total_gross_wt));
+            obj.insert("total_net_weight_display".to_string(), json!(total_net_wt));
         }
         Ok(invoice_val)
     } else {
@@ -3698,6 +3881,7 @@ pub async fn render_custom_order_slip(
         auto_print: Some(0),
         copies: Some(1),
         is_default: Some(1),
+        include_in_print: Some(0),
         is_active: Some(1),
         letterhead_data: None,
         use_letterhead: Some(0),
@@ -3814,6 +3998,75 @@ fn extract_export_details(metadata: &Option<String>) -> Option<serde_json::Value
         }
     }
     None
+}
+
+fn extract_packing_details(metadata: &Option<String>) -> Vec<serde_json::Value> {
+    if let Some(meta_str) = metadata {
+        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(meta_str) {
+            if let Some(arr) = meta.get("packing_details").and_then(|v| v.as_array()) {
+                return arr.clone();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn find_packing_detail(
+    details: &[serde_json::Value],
+    idx: usize,
+    product_id: Option<&str>,
+) -> Option<serde_json::Value> {
+    if let Some(found) = details.iter().find(|d| d.get("item_index").and_then(|v| v.as_u64()) == Some(idx as u64)) {
+        return Some(found.clone());
+    }
+    if let Some(pid) = product_id {
+        if let Some(found) = details.iter().find(|d| d.get("product_id").and_then(|v| v.as_str()) == Some(pid)) {
+            return Some(found.clone());
+        }
+    }
+    details.get(idx).cloned()
+}
+
+fn parse_leading_f64(s: &str) -> Option<f64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let num_str: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    if num_str.is_empty() {
+        None
+    } else {
+        num_str.parse::<f64>().ok()
+    }
+}
+
+fn compute_packing_weight_totals(items: &[serde_json::Value]) -> (String, String) {
+    let mut gross_sum = 0.0;
+    let mut has_gross = false;
+    let mut net_sum = 0.0;
+    let mut has_net = false;
+
+    for item in items {
+        if let Some(s) = item.get("total_weight").and_then(|v| v.as_str()) {
+            if let Some(val) = parse_leading_f64(s) {
+                gross_sum += val;
+                has_gross = true;
+            }
+        }
+        if let Some(s) = item.get("net_weight").and_then(|v| v.as_str()) {
+            if let Some(val) = parse_leading_f64(s) {
+                net_sum += val;
+                has_net = true;
+            }
+        }
+    }
+
+    let gross_str = if has_gross { format!("{:.2}", gross_sum) } else { String::new() };
+    let net_str = if has_net { format!("{:.2}", net_sum) } else { String::new() };
+    (gross_str, net_str)
 }
 
 async fn is_cash_or_bank_party(pool: &SqlitePool, account_id: &str, party_name: &str) -> bool {

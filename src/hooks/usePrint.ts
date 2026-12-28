@@ -1,6 +1,11 @@
 import { useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
+import { combineRenderedBundle, RenderedTemplateItem } from '@/lib/printBundle';
+import {
+    PrintTemplateOption,
+    requestPrintDesignSelection,
+} from '@/components/dialogs/PrintDesignPickerDialog';
 
 interface PrintOptions {
     voucherId: string;
@@ -113,11 +118,41 @@ export function usePrint() {
 
         try {
             setIsPrinting(true);
-            const content = await invoke<string>('render_invoice', {
-                voucherId,
-                voucherType,
-                templateId: templateId || null,
-            });
+            let content: string;
+            if (templateId) {
+                content = await invoke<string>('render_invoice', {
+                    voucherId,
+                    voucherType,
+                    templateId: String(templateId),
+                });
+            } else {
+                const templates = await invoke<PrintTemplateOption[]>('get_print_templates_for_voucher', {
+                    voucherType,
+                });
+
+                let chosenIds: string[] | null = null;
+                if (templates.length > 1) {
+                    setIsPrinting(false);
+                    const result = await requestPrintDesignSelection({
+                        voucherId,
+                        voucherType,
+                        filename,
+                        templates,
+                    });
+                    if (result.action === 'cancel' || result.templateIds.length === 0) {
+                        return;
+                    }
+                    chosenIds = result.templateIds;
+                    setIsPrinting(true);
+                }
+
+                const bundle = await invoke<RenderedTemplateItem[]>('render_invoice_bundle', {
+                    voucherId,
+                    voucherType,
+                    templateIds: chosenIds,
+                });
+                content = combineRenderedBundle(bundle);
+            }
 
             await printRaw(content, undefined, filename);
 
