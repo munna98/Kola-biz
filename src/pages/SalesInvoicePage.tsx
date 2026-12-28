@@ -2036,7 +2036,15 @@ export default function SalesInvoicePage() {
                         : undefined;
                       return {
                         product_id: it.product_id,
-                        description: it.description,
+                        // Prefer the product master name for packing slips; the
+                        // line description can be blank or contain custom text.
+                        description:
+                          (it.product_id
+                            ? products.find(p => String(p.id) === String(it.product_id))?.name
+                            : undefined) ||
+                          it.product_name ||
+                          it.description ||
+                          '',
                         initial_quantity: it.initial_quantity,
                         unit_name: units.find(u => u.id === it.unit_id)?.symbol,
                         factor_to_base: conv?.factor_to_base ?? null,
