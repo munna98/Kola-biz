@@ -1279,20 +1279,22 @@ export default function SalesInvoicePage() {
       if (invoice.metadata) {
         try {
           const meta = JSON.parse(invoice.metadata);
+          // These maps are keyed by the active tab ID (not the invoice ID).
+          const tabId = salesState.activeTabId;
           if (meta.ship_to) {
-            setShipToMap(prev => ({ ...prev, [id]: meta.ship_to }));
+            setShipToMap(prev => ({ ...prev, [tabId]: meta.ship_to }));
           } else {
-            setShipToMap(prev => ({ ...prev, [id]: undefined }));
+            setShipToMap(prev => ({ ...prev, [tabId]: undefined }));
           }
           if (meta.export_details) {
-            setExportDetailsMap(prev => ({ ...prev, [id]: meta.export_details }));
+            setExportDetailsMap(prev => ({ ...prev, [tabId]: meta.export_details }));
           } else {
-            setExportDetailsMap(prev => ({ ...prev, [id]: undefined }));
+            setExportDetailsMap(prev => ({ ...prev, [tabId]: undefined }));
           }
           if (meta.packing_details) {
-            setPackingDetailsMap(prev => ({ ...prev, [id]: meta.packing_details }));
+            setPackingDetailsMap(prev => ({ ...prev, [tabId]: meta.packing_details }));
           } else {
-            setPackingDetailsMap(prev => ({ ...prev, [id]: undefined }));
+            setPackingDetailsMap(prev => ({ ...prev, [tabId]: undefined }));
           }
         } catch (e) {
           console.error("Failed to parse metadata", e);
