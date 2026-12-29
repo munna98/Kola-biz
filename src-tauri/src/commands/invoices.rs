@@ -1113,6 +1113,66 @@ pub async fn create_purchase_invoice(
     Ok(voucher_id.to_string())
 }
 
+pub(crate) async fn soft_delete_payment_voucher_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    payment_id: &str,
+) -> Result<(), String> {
+    // Delete journal entries for the payment/receipt
+    sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
+        .bind(payment_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Delete voucher items for the payment/receipt
+    sqlx::query("DELETE FROM voucher_items WHERE voucher_id = ?")
+        .bind(payment_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Delete payment allocations where this payment voucher is involved
+    sqlx::query("DELETE FROM payment_allocations WHERE payment_voucher_id = ?")
+        .bind(payment_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Release UNIQUE voucher_no constraint (and decrement sequence in offline mode only)
+    crate::voucher_seq::handle_voucher_deletion_in_tx(tx, payment_id).await?;
+
+    // Soft-delete instead of hard-delete so cloud sync propagates the deletion
+    // instead of resurrecting the row during count reconciliation.
+    sqlx::query(
+        "UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    )
+    .bind(payment_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+async fn soft_delete_linked_payments_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    invoice_id: &str,
+) -> Result<(), String> {
+    let related_payment_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM vouchers WHERE created_from_invoice_id = ? AND deleted_at IS NULL",
+    )
+    .bind(invoice_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    for payment_id in &related_payment_ids {
+        soft_delete_payment_voucher_in_tx(tx, payment_id).await?;
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn delete_purchase_invoice(
     registry: State<'_, Arc<DbRegistry>>,
@@ -1121,44 +1181,8 @@ pub async fn delete_purchase_invoice(
     let pool = registry.active_pool().await?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
-    // Get all payment/receipt vouchers created from this invoice
-    let related_payment_ids: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM vouchers WHERE created_from_invoice_id = ?")
-            .bind(&id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    // Delete related data for each payment/receipt voucher created from this invoice
-    for payment_id in &related_payment_ids {
-        // Delete journal entries for the payment
-        sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
-            .bind(payment_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Delete voucher items for the payment
-        sqlx::query("DELETE FROM voucher_items WHERE voucher_id = ?")
-            .bind(payment_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Delete payment allocations where this payment voucher is involved
-        sqlx::query("DELETE FROM payment_allocations WHERE payment_voucher_id = ?")
-            .bind(payment_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Delete the payment voucher itself
-        sqlx::query("DELETE FROM vouchers WHERE id = ?")
-            .bind(payment_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    // Soft-delete all active payment/receipt vouchers created from this invoice
+    soft_delete_linked_payments_in_tx(&mut tx, &id).await?;
 
     // Delete related journal entries for the invoice
     sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
@@ -1377,43 +1401,12 @@ pub async fn update_purchase_invoice(
             .map_err(|e| e.to_string())?;
 
             if is_cash_or_bank {
-                // Delete related quick payments
-                let related_payment_ids: Vec<String> =
-                    sqlx::query_scalar("SELECT id FROM vouchers WHERE created_from_invoice_id = ?")
-                        .bind(&voucher_id)
-                        .fetch_all(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                for payment_id in &related_payment_ids {
-                    sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
-                        .bind(payment_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                    sqlx::query("DELETE FROM voucher_items WHERE voucher_id = ?")
-                        .bind(payment_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                    sqlx::query("DELETE FROM payment_allocations WHERE payment_voucher_id = ?")
-                        .bind(payment_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                    sqlx::query("DELETE FROM vouchers WHERE id = ?")
-                        .bind(payment_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
+                // Soft-delete related quick payments so cloud sync propagates the deletion
+                soft_delete_linked_payments_in_tx(&mut tx, &voucher_id).await?;
             } else {
-                // Update linked vouchers' party_id and party_type
+                // Update linked active vouchers' party_id and party_type (bump updated_at for cloud sync)
                 sqlx::query(
-                    "UPDATE vouchers SET party_id = ?, party_type = ? WHERE created_from_invoice_id = ?"
+                    "UPDATE vouchers SET party_id = ?, party_type = ?, updated_at = CURRENT_TIMESTAMP WHERE created_from_invoice_id = ? AND deleted_at IS NULL"
                 )
                 .bind(&invoice.supplier_id)
                 .bind(&invoice.party_type)
@@ -1433,9 +1426,9 @@ pub async fn update_purchase_invoice(
                 .await
                 .map_err(|e| e.to_string())?;
 
-                // Update voucher items' ledger_id in linked vouchers
+                // Update voucher items' ledger_id in linked active vouchers
                 sqlx::query(
-                    "UPDATE voucher_items SET ledger_id = ? WHERE voucher_id IN (SELECT id FROM vouchers WHERE created_from_invoice_id = ?)"
+                    "UPDATE voucher_items SET ledger_id = ? WHERE voucher_id IN (SELECT id FROM vouchers WHERE created_from_invoice_id = ? AND deleted_at IS NULL)"
                 )
                 .bind(&invoice.supplier_id)
                 .bind(&voucher_id)
@@ -1443,9 +1436,9 @@ pub async fn update_purchase_invoice(
                 .await
                 .map_err(|e| e.to_string())?;
 
-                // Update journal entries' account_id in linked vouchers
+                // Update journal entries' account_id in linked active vouchers
                 sqlx::query(
-                    "UPDATE journal_entries SET account_id = ? WHERE voucher_id IN (SELECT id FROM vouchers WHERE created_from_invoice_id = ?) AND account_id = ?"
+                    "UPDATE journal_entries SET account_id = ? WHERE voucher_id IN (SELECT id FROM vouchers WHERE created_from_invoice_id = ? AND deleted_at IS NULL) AND account_id = ?"
                 )
                 .bind(&invoice.supplier_id)
                 .bind(&voucher_id)
@@ -2470,44 +2463,8 @@ pub async fn delete_sales_invoice(
     let pool = registry.active_pool().await?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
-    // Get all payment/receipt vouchers created from this invoice
-    let related_receipt_ids: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM vouchers WHERE created_from_invoice_id = ?")
-            .bind(&id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    // Delete related data for each payment/receipt voucher created from this invoice
-    for receipt_id in &related_receipt_ids {
-        // Delete journal entries for the receipt
-        sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
-            .bind(receipt_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Delete voucher items for the receipt
-        sqlx::query("DELETE FROM voucher_items WHERE voucher_id = ?")
-            .bind(receipt_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Delete payment allocations where this receipt voucher is involved
-        sqlx::query("DELETE FROM payment_allocations WHERE payment_voucher_id = ?")
-            .bind(receipt_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Delete the receipt voucher itself
-        sqlx::query("DELETE FROM vouchers WHERE id = ?")
-            .bind(receipt_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    // Soft-delete all active payment/receipt vouchers created from this invoice
+    soft_delete_linked_payments_in_tx(&mut tx, &id).await?;
 
     // Delete related journal entries for the invoice
     sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
@@ -2711,43 +2668,12 @@ pub async fn update_sales_invoice(
             .map_err(|e| e.to_string())?;
 
             if is_cash_or_bank {
-                // Delete related quick payments
-                let related_receipt_ids: Vec<String> =
-                    sqlx::query_scalar("SELECT id FROM vouchers WHERE created_from_invoice_id = ?")
-                        .bind(&voucher_id)
-                        .fetch_all(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                for receipt_id in &related_receipt_ids {
-                    sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
-                        .bind(receipt_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                    sqlx::query("DELETE FROM voucher_items WHERE voucher_id = ?")
-                        .bind(receipt_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                    sqlx::query("DELETE FROM payment_allocations WHERE payment_voucher_id = ?")
-                        .bind(receipt_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                    sqlx::query("DELETE FROM vouchers WHERE id = ?")
-                        .bind(receipt_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
+                // Soft-delete related quick payments so cloud sync propagates the deletion
+                soft_delete_linked_payments_in_tx(&mut tx, &voucher_id).await?;
             } else {
-                // Update linked vouchers' party_id and party_type
+                // Update linked active vouchers' party_id and party_type (bump updated_at for cloud sync)
                 sqlx::query(
-                    "UPDATE vouchers SET party_id = ?, party_type = ? WHERE created_from_invoice_id = ?"
+                    "UPDATE vouchers SET party_id = ?, party_type = ?, updated_at = CURRENT_TIMESTAMP WHERE created_from_invoice_id = ? AND deleted_at IS NULL"
                 )
                 .bind(&invoice.customer_id)
                 .bind(&invoice.party_type)
@@ -2767,9 +2693,9 @@ pub async fn update_sales_invoice(
                 .await
                 .map_err(|e| e.to_string())?;
 
-                // Update voucher items' ledger_id in linked vouchers
+                // Update voucher items' ledger_id in linked active vouchers
                 sqlx::query(
-                    "UPDATE voucher_items SET ledger_id = ? WHERE voucher_id IN (SELECT id FROM vouchers WHERE created_from_invoice_id = ?)"
+                    "UPDATE voucher_items SET ledger_id = ? WHERE voucher_id IN (SELECT id FROM vouchers WHERE created_from_invoice_id = ? AND deleted_at IS NULL)"
                 )
                 .bind(&invoice.customer_id)
                 .bind(&voucher_id)
@@ -2777,9 +2703,9 @@ pub async fn update_sales_invoice(
                 .await
                 .map_err(|e| e.to_string())?;
 
-                // Update journal entries' account_id in linked vouchers
+                // Update journal entries' account_id in linked active vouchers
                 sqlx::query(
-                    "UPDATE journal_entries SET account_id = ? WHERE voucher_id IN (SELECT id FROM vouchers WHERE created_from_invoice_id = ?) AND account_id = ?"
+                    "UPDATE journal_entries SET account_id = ? WHERE voucher_id IN (SELECT id FROM vouchers WHERE created_from_invoice_id = ? AND deleted_at IS NULL) AND account_id = ?"
                 )
                 .bind(&invoice.customer_id)
                 .bind(&voucher_id)

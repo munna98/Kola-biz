@@ -710,7 +710,7 @@ pub async fn delete_payment(
             "unpaid"
         };
 
-        sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+        sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(status)
             .bind(&inv_id)
             .execute(&mut *tx)
@@ -826,7 +826,7 @@ pub async fn update_payment(
             "unpaid"
         };
 
-        sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+        sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(status)
             .bind(&inv_id)
             .execute(&mut *tx)
@@ -1821,7 +1821,7 @@ pub async fn delete_receipt(
             "unpaid"
         };
 
-        sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+        sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(status)
             .bind(&inv_id)
             .execute(&mut *tx)
@@ -1936,7 +1936,7 @@ pub async fn update_receipt(
             "unpaid"
         };
 
-        sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+        sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(status)
             .bind(&inv_id)
             .execute(&mut *tx)

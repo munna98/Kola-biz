@@ -150,7 +150,7 @@ pub async fn create_allocation(
         "unpaid"
     };
 
-    sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+    sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(status)
         .bind(&allocation.invoice_voucher_id)
         .execute(&mut *tx)
@@ -234,7 +234,7 @@ pub async fn get_invoice_allocations_with_details(
             WHERE (debit > 0 AND (SELECT voucher_type FROM vouchers WHERE id = voucher_id) = 'receipt') 
                OR (credit > 0 AND (SELECT voucher_type FROM vouchers WHERE id = voucher_id) = 'payment')
         ) je ON v.id = je.voucher_id
-        WHERE pa.invoice_voucher_id = ?
+        WHERE pa.invoice_voucher_id = ? AND v.deleted_at IS NULL
         ORDER BY pa.allocation_date DESC, pa.id DESC",
     )
     .bind(invoice_voucher_id)
@@ -252,13 +252,14 @@ pub async fn delete_allocation(
     let pool = registry.active_pool().await?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
-    // Get invoice_id before deleting
-    let invoice_id: String =
-        sqlx::query_scalar("SELECT invoice_voucher_id FROM payment_allocations WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+    // Get invoice_id and payment_voucher_id before deleting
+    let (invoice_id, payment_voucher_id): (String, String) = sqlx::query_as(
+        "SELECT invoice_voucher_id, payment_voucher_id FROM payment_allocations WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
 
     // Delete allocation
     sqlx::query("DELETE FROM payment_allocations WHERE id = ?")
@@ -266,6 +267,31 @@ pub async fn delete_allocation(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+
+    // If this payment/receipt voucher was auto-created from this invoice (quick payment)
+    // and has no remaining allocations, soft-delete it so it doesn't stay orphaned offline or in cloud.
+    let created_from: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT created_from_invoice_id FROM vouchers WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(&payment_voucher_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if created_from.flatten().as_deref() == Some(invoice_id.as_str()) {
+        let remaining_allocs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM payment_allocations WHERE payment_voucher_id = ?",
+        )
+        .bind(&payment_voucher_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if remaining_allocs == 0 {
+            crate::commands::invoices::soft_delete_payment_voucher_in_tx(&mut tx, &payment_voucher_id)
+                .await?;
+        }
+    }
 
     // Recalculate invoice status
     let total_allocated: f64 = sqlx::query_scalar(
@@ -296,7 +322,7 @@ pub async fn delete_allocation(
         "unpaid"
     };
 
-    sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+    sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(status)
         .bind(invoice_id)
         .execute(&mut *tx)
@@ -517,7 +543,7 @@ pub async fn create_quick_payment(
         "unpaid"
     };
 
-    sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+    sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(status)
         .bind(&payment.invoice_id)
         .execute(&mut *tx)
@@ -587,7 +613,8 @@ pub async fn update_quick_payment(
              grand_total = ?,
              metadata = ?, 
              narration = ?,
-             account_id = ?
+             account_id = ?,
+             updated_at = CURRENT_TIMESTAMP
          WHERE id = ?",
     )
     .bind(&payment.payment_date)
@@ -736,7 +763,7 @@ pub async fn update_quick_payment(
         "unpaid"
     };
 
-    sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+    sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(status)
         .bind(&payment.invoice_id)
         .execute(&mut *tx)
