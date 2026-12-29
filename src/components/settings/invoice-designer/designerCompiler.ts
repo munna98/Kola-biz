@@ -64,7 +64,7 @@ export function compileDesign(design: TemplateDesign): {
             (el.type === 'table' && el.tableConfig?.columns.some(c => c.key === 'old_balance'))
         );
         if (!hasOldBalance) {
-            bodyHtml += `\n<!-- Account Summary -->\n<div style="border-top:1px dashed #000;margin:10px 0;padding:5px 0;font-size:10pt;color:#000;">\n    <div style="display:flex;justify-content:space-between;"><span>Old Bal:</span><span>{{format_currency old_balance}}</span></div>\n    <div style="display:flex;justify-content:space-between;"><span>Bill Amt:</span><span>{{format_currency grand_total}}</span></div>\n    <div style="display:flex;justify-content:space-between;"><span>Paid Amt:</span><span>{{format_currency paid_amount}}</span></div>\n    <div style="display:flex;justify-content:space-between;font-weight:bold;border-top:1px dotted #000;padding-top:2px;margin-top:2px;font-size:11pt;"><span>Bal Due:</span><span>{{format_currency balance_due}}</span></div>\n</div>`;
+            bodyHtml += `\n{{#unless is_cash}}\n<!-- Account Summary -->\n<div style="border-top:1px dashed #000;margin:10px 0;padding:5px 0;font-size:10pt;color:#000;">\n    <div style="display:flex;justify-content:space-between;"><span>Old Bal:</span><span>{{format_currency old_balance}}</span></div>\n    <div style="display:flex;justify-content:space-between;"><span>Bill Amt:</span><span>{{format_currency grand_total}}</span></div>\n    <div style="display:flex;justify-content:space-between;"><span>Paid Amt:</span><span>{{format_currency paid_amount}}</span></div>\n    <div style="display:flex;justify-content:space-between;font-weight:bold;border-top:1px dotted #000;padding-top:2px;margin-top:2px;font-size:11pt;"><span>Bal Due:</span><span>{{format_currency balance_due}}</span></div>\n</div>\n{{/unless}}`;
         }
     } else {
         const letterheadWrapper = `{{#if use_letterhead}}\n<div class="letterhead-bg-wrapper" style="position:absolute;top:0;left:0;width:${design.pageSize.width}mm;height:${design.pageSize.height}mm;z-index:0;pointer-events:none;overflow:hidden;">\n    <svg viewBox="0 0 ${design.pageSize.width} ${design.pageSize.height}" width="${design.pageSize.width}mm" height="${design.pageSize.height}mm" style="width:100%;height:100%;display:block;">\n        <image href="{{letterhead_data}}" x="0" y="0" width="${design.pageSize.width}" height="${design.pageSize.height}" preserveAspectRatio="none" />\n    </svg>\n</div>\n{{/if}}\n`;
@@ -322,9 +322,28 @@ function renderThermalTable(el: DesignerElement): string {
     return html;
 }
 
+function isAccountSummaryRow(row: { field: string; label?: string }, totalRows: number): boolean {
+    if (
+        row.field === 'old_balance' ||
+        row.field === 'total_balance' ||
+        row.field === 'paid_amount' ||
+        row.field === 'balance_due'
+    ) {
+        return true;
+    }
+    if (row.field === 'grand_total' && totalRows === 1 && row.label && /\bbill\b/i.test(row.label)) {
+        return true;
+    }
+    return false;
+}
+
 function renderThermalTotals(el: DesignerElement): string {
     const config = el.totalsConfig;
     if (!config) return '';
+
+    const allAccountSummary =
+        config.rows.length > 0 &&
+        config.rows.every(row => isAccountSummaryRow(row, config.rows.length));
 
     const fontSize = el.styles.fontSize || 10;
     // Inherit font properties from el.styles so property panel changes are reflected in print
@@ -380,11 +399,16 @@ function renderThermalTotals(el: DesignerElement): string {
             valueHtml = `{{${row.field}}}`;
         }
 
-        html += `<div style="display:flex;justify-content:space-between;padding:1px 0;color:#000;${fontFamily}${fontWeight}${extraStyle}"><span>${escapeHtml(row.label)}:</span><span>${valueHtml}</span></div>`;
+        const rowHtml = `<div style="display:flex;justify-content:space-between;padding:1px 0;color:#000;${fontFamily}${fontWeight}${extraStyle}"><span>${escapeHtml(row.label)}:</span><span>${valueHtml}</span></div>`;
+        if (!allAccountSummary && isAccountSummaryRow(row, config.rows.length)) {
+            html += `{{#unless is_cash}}${rowHtml}{{/unless}}`;
+        } else {
+            html += rowHtml;
+        }
     }
 
     html += '</div>';
-    return html;
+    return allAccountSummary ? `{{#unless is_cash}}${html}{{/unless}}` : html;
 }
 
 function buildThermalInlineStyle(el: DesignerElement): string {

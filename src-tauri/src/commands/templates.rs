@@ -198,7 +198,8 @@ pub async fn render_invoice_bundle(
 
     let mut rendered = Vec::with_capacity(templates.len());
     for raw_tpl in templates {
-        let template = normalize_template_quantity_formatting(raw_tpl);
+        let mut template = normalize_template_quantity_formatting(raw_tpl);
+        inject_cash_balance_guard(&mut template);
         let mut engine = TEMPLATE_ENGINE.lock().map_err(|e| e.to_string())?;
         let html = engine.render_invoice(&template, &company, voucher_data.clone())?;
         rendered.push(RenderedTemplateItem {
@@ -596,28 +597,7 @@ pub async fn render_invoice(
 
     // 5. Dynamically inject {{#unless is_cash}} around Account Summary
     //    in case the database template hasn't been updated with the conditional yet.
-    if !template.body_html.contains("unless is_cash") {
-        if let Some(pos) = template.body_html.find("<!-- Account Summary -->") {
-            template.body_html.insert_str(pos, "{{#unless is_cash}}\n");
-            template.body_html.push_str("\n{{/unless}}");
-        } else if let Some(pos) = template.body_html.find("account-summary") {
-            // Find the start of the <div that contains account-summary
-            if let Some(div_start) = template.body_html[..pos].rfind('<') {
-                template
-                    .body_html
-                    .insert_str(div_start, "{{#unless is_cash}}\n");
-                template.body_html.push_str("\n{{/unless}}");
-            }
-        } else if let Some(pos) = template.body_html.find("old_balance") {
-            // Fallback: find the div containing old_balance
-            if let Some(div_start) = template.body_html[..pos].rfind("<div") {
-                template
-                    .body_html
-                    .insert_str(div_start, "{{#unless is_cash}}\n");
-                template.body_html.push_str("\n{{/unless}}");
-            }
-        }
-    }
+    inject_cash_balance_guard(&mut template);
 
     // Dynamically inject letterhead background wrapper if enabled and not present in header_html
     if template.use_letterhead.unwrap_or(0) == 1 && !template.header_html.contains("letterhead-bg-wrapper") {
@@ -3951,7 +3931,8 @@ pub async fn render_co_invoice(
         .map_err(|e| e.to_string())?;
 
     let voucher_data = get_sales_invoice_data(&pool, invoice_id).await?;
-    let template = normalize_template_quantity_formatting(template);
+    let mut template = normalize_template_quantity_formatting(template);
+    inject_cash_balance_guard(&mut template);
 
     let mut engine = TEMPLATE_ENGINE.lock().map_err(|e| e.to_string())?;
     engine.render_invoice(&template, &company, voucher_data)
@@ -4090,4 +4071,175 @@ async fn is_cash_or_bank_party(pool: &SqlitePool, account_id: &str, party_name: 
 
     let name_lower = party_name.trim().to_lowercase();
     name_lower == "cash" || name_lower == "bank" || account_id == "sys_cash"
+}
+
+fn find_enclosing_div_start(html: &str, pos: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let limit = pos.min(bytes.len());
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0;
+
+    while i < limit {
+        if bytes[i] == b'<' {
+            let rest = &html[i..limit];
+            if rest.starts_with("<div") {
+                let next = bytes.get(i + 4).copied();
+                if matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')) {
+                    stack.push(i);
+                    i += 4;
+                    continue;
+                }
+            } else if rest.starts_with("</div") {
+                let next = bytes.get(i + 5).copied();
+                if matches!(next, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>')) {
+                    stack.pop();
+                    i += 5;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Walk up from innermost div to outer wrapper (e.g. designerCompiler emits <div><div>...</div></div>),
+    // stopping before any ancestor that contains unrelated content like the items table or totals.
+    let mut chosen = stack.pop()?;
+    while let Some(outer) = stack.pop() {
+        let between = &html[outer..chosen];
+        let has_unrelated = between.contains("<table")
+            || between.contains("{{#each")
+            || between.contains("subtotal");
+        if has_unrelated {
+            break;
+        }
+        chosen = outer;
+    }
+
+    Some(chosen)
+}
+
+fn inject_cash_balance_guard(template: &mut InvoiceTemplate) {
+    if template.body_html.contains("unless is_cash")
+        || template.footer_html.contains("unless is_cash")
+    {
+        return;
+    }
+
+    if let Some(pos) = template.body_html.find("<!-- Account Summary -->") {
+        template.body_html.insert_str(pos, "{{#unless is_cash}}\n");
+        template.body_html.push_str("\n{{/unless}}");
+    } else if let Some(pos) = template.body_html.find("account-summary") {
+        if let Some(div_start) = template.body_html[..pos].rfind("<div") {
+            template
+                .body_html
+                .insert_str(div_start, "{{#unless is_cash}}\n");
+            template.body_html.push_str("\n{{/unless}}");
+        }
+    } else if let Some(pos) = template
+        .body_html
+        .find("old_balance")
+        .or_else(|| template.body_html.find("total_balance"))
+        .or_else(|| template.body_html.find("balance_due"))
+    {
+        if let Some(div_start) = find_enclosing_div_start(&template.body_html, pos) {
+            template
+                .body_html
+                .insert_str(div_start, "{{#unless is_cash}}\n");
+            template.body_html.push_str("\n{{/unless}}");
+        }
+    } else if let Some(pos) = template
+        .footer_html
+        .find("old_balance")
+        .or_else(|| template.footer_html.find("total_balance"))
+        .or_else(|| template.footer_html.find("balance_due"))
+    {
+        if let Some(div_start) = find_enclosing_div_start(&template.footer_html, pos) {
+            template
+                .footer_html
+                .insert_str(div_start, "{{#unless is_cash}}\n");
+            template.footer_html.push_str("\n{{/unless}}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cash_balance_guard_tests {
+    use super::*;
+
+    fn dummy_template(body_html: &str, footer_html: &str) -> InvoiceTemplate {
+        InvoiceTemplate {
+            id: "t1".to_string(),
+            template_number: "TPL-001".to_string(),
+            name: "Thermal 80mm".to_string(),
+            description: None,
+            voucher_type: "sales_invoice".to_string(),
+            template_format: "thermal_80mm".to_string(),
+            design_mode: Some("standard".to_string()),
+            layout_config: None,
+            header_html: String::new(),
+            body_html: body_html.to_string(),
+            footer_html: footer_html.to_string(),
+            styles_css: String::new(),
+            show_logo: Some(1),
+            show_company_address: Some(1),
+            show_party_name: Some(1),
+            show_party_address: Some(1),
+            table_row_padding: Some(4),
+            show_gstin: Some(1),
+            show_item_images: Some(0),
+            show_item_hsn: Some(0),
+            show_bank_details: Some(0),
+            show_qr_code: Some(0),
+            show_signature: Some(0),
+            show_terms: Some(0),
+            show_less_column: Some(1),
+            show_discount_column: Some(0),
+            show_amount_column: Some(1),
+            show_balance_section: Some(1),
+            show_freight_charge: Some(1),
+            balance_font_size: Some(10),
+            balance_bold: Some(0),
+            auto_print: Some(0),
+            copies: Some(1),
+            is_default: Some(1),
+            include_in_print: Some(0),
+            is_active: Some(1),
+            letterhead_data: None,
+            use_letterhead: Some(0),
+            letterhead_margin_top: Some(45.0),
+            letterhead_margin_bottom: Some(25.0),
+            header_title: None,
+            bill_note: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn wraps_outer_div_for_designer_compiled_thermal_rows() {
+        let body = r#"<div><table>{{#each items}}<tr><td>Item</td></tr>{{/each}}</table></div>
+<div style="font-size:9pt;"><div style="display:flex;"><span>Old Bal:</span><span>{{format_currency old_balance}}</span></div></div>
+<div style="font-size:9pt;"><div style="display:flex;"><span>Bal Due:</span><span>{{format_currency balance_due}}</span></div></div>"#;
+        let mut tpl = dummy_template(body, "");
+        inject_cash_balance_guard(&mut tpl);
+        assert!(tpl.body_html.contains("{{#unless is_cash}}\n<div style=\"font-size:9pt;\"><div style=\"display:flex;\"><span>Old Bal:</span>"));
+        assert!(tpl.body_html.ends_with("\n{{/unless}}"));
+    }
+
+    #[test]
+    fn skips_when_already_guarded_in_body() {
+        let body = r#"{{#unless is_cash}}<div>{{format_currency old_balance}}</div>{{/unless}}"#;
+        let mut tpl = dummy_template(body, "");
+        inject_cash_balance_guard(&mut tpl);
+        assert_eq!(tpl.body_html, body);
+    }
+
+    #[test]
+    fn wraps_balance_due_when_old_balance_removed() {
+        let body = r#"<div style="font-size:9pt;"><div style="display:flex;"><span>Bal Due:</span><span>{{format_currency balance_due}}</span></div></div>"#;
+        let mut tpl = dummy_template(body, "");
+        inject_cash_balance_guard(&mut tpl);
+        assert!(tpl.body_html.starts_with("{{#unless is_cash}}\n<div style=\"font-size:9pt;\">"));
+        assert!(tpl.body_html.ends_with("\n{{/unless}}"));
+    }
 }
