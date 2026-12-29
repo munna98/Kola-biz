@@ -567,8 +567,13 @@ pub async fn execute_raw_query(
         return Err("Query cannot be empty".to_string());
     }
 
-    // Determine if this is a SELECT-like query
-    let upper = trimmed.to_uppercase();
+    // Determine if this is a SELECT-like query (ignoring leading SQL line comments)
+    let first_non_comment = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("--"))
+        .unwrap_or(trimmed);
+    let upper = first_non_comment.to_uppercase();
     let is_select = upper.starts_with("SELECT")
         || upper.starts_with("PRAGMA")
         || upper.starts_with("EXPLAIN")
@@ -628,16 +633,27 @@ pub async fn execute_raw_query(
             is_select: true,
         })
     } else {
-        // Execute as a statement (INSERT, UPDATE, DELETE, etc.)
-        let result = sqlx::query(trimmed)
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        // Execute as a mutating statement/script (INSERT, UPDATE, DELETE, DDL, etc.)
+        let rows_affected = if let Some(cloud_cfg) = crate::cloud_sync::get_active_cloud_config() {
+            crate::cloud_sync::execute_and_broadcast_cloud_sql(
+                &pool,
+                &cloud_cfg.url,
+                &cloud_cfg.token,
+                trimmed,
+            )
+            .await?
+        } else {
+            let result = sqlx::raw_sql(trimmed)
+                .execute(&pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            result.rows_affected()
+        };
 
         Ok(QueryResult {
             columns: vec![],
             rows: vec![],
-            rows_affected: result.rows_affected(),
+            rows_affected,
             is_select: false,
         })
     }

@@ -94,6 +94,283 @@ fn val_to_i64(v: Result<libsql::Value, libsql::Error>) -> i64 {
     }
 }
 
+async fn ensure_local_sql_state_table(pool: &SqlitePool) -> Result<i64, String> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _local_cloud_sql_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_sql_seq INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| format!("Failed to ensure _local_cloud_sql_state: {}", e))?;
+
+    sqlx::query("INSERT OR IGNORE INTO _local_cloud_sql_state (id, last_sql_seq) VALUES (1, 0)")
+        .execute(pool)
+        .await
+        .map_err(|e| format!("Failed to initialize _local_cloud_sql_state: {}", e))?;
+
+    let seq: i64 = sqlx::query_scalar("SELECT last_sql_seq FROM _local_cloud_sql_state WHERE id = 1")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    Ok(seq)
+}
+
+async fn set_local_sql_state_seq(pool: &SqlitePool, seq: i64) {
+    let _ = sqlx::query(
+        "UPDATE _local_cloud_sql_state SET last_sql_seq = MAX(last_sql_seq, ?) WHERE id = 1",
+    )
+    .bind(seq)
+    .execute(pool)
+    .await;
+}
+
+async fn ensure_remote_sql_log_table(conn: &libsql::Connection) -> Result<(), String> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS _cloud_sync_sql_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            sql_text TEXT NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )",
+        (),
+    )
+    .await
+    .map_err(|e| format!("Failed to ensure remote _cloud_sync_sql_log: {}", e))?;
+    Ok(())
+}
+
+/// Execute a mutating raw SQL script on Turso, log it to `_cloud_sync_sql_log` and `_cloud_sync_log`
+/// so all other synced clients replay it before pushing, then execute it on the local SQLite pool.
+pub async fn execute_and_broadcast_cloud_sql(
+    pool: &SqlitePool,
+    url: &str,
+    token: &str,
+    sql: &str,
+) -> Result<u64, String> {
+    let conn = connect_remote(url, token).await?;
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS _cloud_sync_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            table_name TEXT NOT NULL,
+            row_pk TEXT NOT NULL
+        )",
+        (),
+    )
+    .await
+    .map_err(|e| format!("Failed to ensure remote _cloud_sync_log: {}", e))?;
+    ensure_remote_sql_log_table(&conn).await?;
+
+    // 1. Execute on Turso first so syntax/connection errors fail before touching local state
+    conn.execute_batch(sql)
+        .await
+        .map_err(|e| format!("Cloud SQL execution failed: {}", e))?;
+
+    // 2. Record the SQL statement in _cloud_sync_sql_log and wake other clients via _cloud_sync_log
+    conn.execute(
+        "INSERT INTO _cloud_sync_sql_log (sql_text) VALUES (?)",
+        vec![libsql::Value::Text(sql.to_string())],
+    )
+    .await
+    .map_err(|e| format!("Failed to log cloud SQL statement: {}", e))?;
+
+    let mut sql_seq: i64 = 0;
+    if let Ok(mut rows) = conn
+        .query("SELECT COALESCE(MAX(seq), 0) FROM _cloud_sync_sql_log", ())
+        .await
+    {
+        if let Ok(Some(r)) = rows.next().await {
+            sql_seq = val_to_i64(r.get_value(0));
+        }
+    }
+
+    let _ = conn
+        .execute(
+            "INSERT INTO _cloud_sync_log (table_name, row_pk) VALUES ('_sql_log', ?)",
+            vec![libsql::Value::Text(sql_seq.to_string())],
+        )
+        .await;
+
+    // 3. Execute on local SQLite and advance local SQL cursor so this client won't replay its own SQL
+    let _ = ensure_local_sql_state_table(pool).await?;
+    let res = sqlx::raw_sql(sql)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("Cloud SQL succeeded, but local SQL execution failed: {}", e))?;
+    if sql_seq > 0 {
+        set_local_sql_state_seq(pool, sql_seq).await;
+    }
+
+    Ok(res.rows_affected())
+}
+
+fn split_sql_statements(sql: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while let Some(c) = chars.next() {
+        if in_line_comment {
+            current.push(c);
+            if c == '\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
+        if in_block_comment {
+            current.push(c);
+            if c == '*' && chars.peek() == Some(&'/') {
+                current.push(chars.next().unwrap());
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if in_single {
+            current.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    current.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            current.push(c);
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push(chars.next().unwrap());
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+
+        if c == '-' && chars.peek() == Some(&'-') {
+            current.push(c);
+            current.push(chars.next().unwrap());
+            in_line_comment = true;
+            continue;
+        }
+        if c == '/' && chars.peek() == Some(&'*') {
+            current.push(c);
+            current.push(chars.next().unwrap());
+            in_block_comment = true;
+            continue;
+        }
+        if c == '\'' {
+            in_single = true;
+            current.push(c);
+            continue;
+        }
+        if c == '"' {
+            in_double = true;
+            current.push(c);
+            continue;
+        }
+        if c == ';' {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                statements.push(trimmed.to_string());
+            }
+            current.clear();
+            continue;
+        }
+        current.push(c);
+    }
+
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        statements.push(trimmed.to_string());
+    }
+    statements
+}
+
+async fn apply_pending_remote_sql_log(
+    conn: &libsql::Connection,
+    local_conn: &mut sqlx::SqliteConnection,
+    is_initial_sync: bool,
+) -> Result<usize, String> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _local_cloud_sql_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_sql_seq INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .execute(&mut *local_conn)
+    .await
+    .map_err(|e| format!("Failed to ensure _local_cloud_sql_state: {}", e))?;
+
+    sqlx::query("INSERT OR IGNORE INTO _local_cloud_sql_state (id, last_sql_seq) VALUES (1, 0)")
+        .execute(&mut *local_conn)
+        .await
+        .map_err(|e| format!("Failed to initialize _local_cloud_sql_state: {}", e))?;
+
+    let local_sql_seq: i64 =
+        sqlx::query_scalar("SELECT last_sql_seq FROM _local_cloud_sql_state WHERE id = 1")
+            .fetch_one(&mut *local_conn)
+            .await
+            .unwrap_or(0);
+
+    let mut pending: Vec<(i64, String)> = Vec::new();
+    {
+        let mut rows = match conn
+            .query(
+                "SELECT seq, sql_text FROM _cloud_sync_sql_log WHERE seq > ? ORDER BY seq ASC",
+                vec![libsql::Value::Integer(local_sql_seq)],
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                // Table may not exist yet on remote if no raw SQL was ever broadcast
+                return Ok(0);
+            }
+        };
+
+        while let Ok(Some(r)) = rows.next().await {
+            let seq = val_to_i64(r.get_value(0));
+            let sql_text = val_to_string(r.get_value(1));
+            pending.push((seq, sql_text));
+        }
+    }
+
+    let mut applied = 0usize;
+    let mut max_seen_seq = local_sql_seq;
+    for (seq, sql_text) in pending {
+        if seq > max_seen_seq {
+            max_seen_seq = seq;
+        }
+        if !is_initial_sync && !sql_text.trim().is_empty() {
+            for stmt in split_sql_statements(&sql_text) {
+                sqlx::query(&stmt)
+                    .execute(&mut *local_conn)
+                    .await
+                    .map_err(|e| format!("Failed to apply remote SQL #{} locally: {}", seq, e))?;
+            }
+            applied += 1;
+        }
+    }
+
+    if max_seen_seq > local_sql_seq {
+        let _ = sqlx::query(
+            "UPDATE _local_cloud_sql_state SET last_sql_seq = MAX(last_sql_seq, ?) WHERE id = 1",
+        )
+        .bind(max_seen_seq)
+        .execute(&mut *local_conn)
+        .await;
+    }
+
+    Ok(applied)
+}
+
 async fn connect_remote(url: &str, token: &str) -> Result<libsql::Connection, String> {
     let clean_url = url.trim();
     let clean_token = token.trim();
@@ -2325,10 +2602,24 @@ async fn sync_company_with_conn(
         }
     };
 
+    // Replay any broadcast raw SQL statements from Turso before checking dirty rows or pushing,
+    // so deletes/updates executed via SQL Query Console on another client take effect first.
+    let mut sql_applied_count: usize = 0;
+    let is_initial_sync = last_remote_seq == 0 || safe_last_sync.is_none();
+    if is_initial_sync || reconcile_counts || remote_max_seq > last_remote_seq {
+        match apply_pending_remote_sql_log(&conn, &mut *local_conn, is_initial_sync).await {
+            Ok(n) => sql_applied_count = n,
+            Err(e) => {
+                sync_errors += 1;
+                eprintln!("[CloudSync] {}", e);
+            }
+        }
+    }
+
     // Fast idle short-circuit: if remote changelog hasn't advanced and local has no dirty rows,
     // return immediately after just 1 Turso row read (`MAX(seq)`).
     let mut preloaded_local_schema: Option<HashMap<String, Vec<String>>> = None;
-    if !pull_only && !reconcile_counts && last_remote_seq > 0 && remote_max_seq <= last_remote_seq {
+    if !pull_only && !reconcile_counts && last_remote_seq > 0 && remote_max_seq <= last_remote_seq && sql_applied_count == 0 {
         if let Some(ref last_sync) = safe_last_sync {
             let l_schema = fetch_local_schema(&mut *local_conn).await?;
             if !has_local_dirty_rows(&mut *local_conn, &l_schema, last_sync).await {
