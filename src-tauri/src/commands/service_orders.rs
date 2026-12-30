@@ -541,7 +541,10 @@ async fn reverse_parts_stock_journals(
     order_id: &str,
 ) -> Result<(), String> {
     let sj_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT stock_journal_id FROM service_order_parts WHERE order_id = ? AND stock_journal_id IS NOT NULL",
+        "SELECT sop.stock_journal_id
+         FROM service_order_parts sop
+         JOIN vouchers v ON sop.stock_journal_id = v.id
+         WHERE sop.order_id = ? AND sop.stock_journal_id IS NOT NULL AND v.deleted_at IS NULL",
     )
     .bind(order_id)
     .fetch_all(&mut **tx)
@@ -564,6 +567,7 @@ async fn reverse_parts_stock_journals(
             .execute(&mut **tx)
             .await
             .map_err(|e| e.to_string())?;
+        crate::voucher_seq::handle_voucher_deletion_in_tx(tx, sj_id).await?;
         sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(sj_id)
             .execute(&mut **tx)
@@ -1054,12 +1058,12 @@ pub async fn update_service_order(
     .map_err(|e| e.to_string())?
     .unwrap_or_else(|| data.customer_id.clone());
 
-    // Collect existing stock journals for parts to reuse or clean up
+    // Collect existing active stock journals for parts to reuse or clean up
     let existing_vouchers: Vec<(String, String)> = sqlx::query_as(
         "SELECT v.id, v.voucher_no
          FROM service_order_parts sop
          JOIN vouchers v ON sop.stock_journal_id = v.id
-         WHERE sop.order_id = ?
+         WHERE sop.order_id = ? AND v.deleted_at IS NULL
          ORDER BY sop.created_at ASC",
     )
     .bind(&id)
@@ -1166,6 +1170,7 @@ pub async fn update_service_order(
 
     if existing_vouchers.len() > data.parts.len() {
         for (unused_id, _) in &existing_vouchers[data.parts.len()..] {
+            crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, unused_id).await?;
             sqlx::query("UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                 .bind(unused_id)
                 .execute(&mut *tx)
@@ -1421,7 +1426,7 @@ pub async fn update_service_order(
                 "unpaid"
             };
 
-            sqlx::query("UPDATE vouchers SET payment_status = ? WHERE id = ?")
+            sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                 .bind(inv_payment_status)
                 .bind(inv_id)
                 .execute(&mut *tx)
@@ -1985,29 +1990,143 @@ pub async fn delete_service_order(
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
 
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT status, final_invoice_id FROM service_orders WHERE id = ? AND deleted_at IS NULL",
+    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT order_no, advance_voucher_id, final_invoice_id FROM service_orders WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(&id)
     .fetch_optional(&pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let (status, final_invoice_id) = match row {
+    let (order_no, advance_voucher_id, final_invoice_id) = match row {
         Some(r) => r,
         None => return Err("Service order not found".to_string()),
     };
 
-    if status == "delivered" || final_invoice_id.is_some() {
-        return Err("Cannot delete an order that has already been delivered and invoiced".to_string());
-    }
-
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
 
-    // Reverse any stock journals for consumed parts
+    // 1. Soft-delete all linked advance receipts belonging to this service order
+    let adv_receipt_ids =
+        get_advance_receipt_ids_in_tx(&mut tx, &order_no, advance_voucher_id.as_deref()).await?;
+
+    for r_id in &adv_receipt_ids {
+        // Only soft-delete if not allocated to some other invoice
+        let other_allocs: i64 = match final_invoice_id.as_deref() {
+            Some(inv_id) => {
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM payment_allocations WHERE payment_voucher_id = ? AND invoice_voucher_id != ?",
+                )
+                .bind(r_id)
+                .bind(inv_id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap_or(0)
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM payment_allocations WHERE payment_voucher_id = ?",
+                )
+                .bind(r_id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap_or(0)
+            }
+        };
+
+        if other_allocs == 0 {
+            crate::commands::invoices::soft_delete_payment_voucher_in_tx(&mut tx, r_id).await?;
+        } else if let Some(inv_id) = final_invoice_id.as_deref() {
+            sqlx::query(
+                "DELETE FROM payment_allocations WHERE payment_voucher_id = ? AND invoice_voucher_id = ?",
+            )
+            .bind(r_id)
+            .bind(inv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 2. If finalized/invoiced, soft-delete all receipts created from the linked invoice and the invoice itself
+    if let Some(ref inv_id) = final_invoice_id {
+        let inv_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM vouchers WHERE id = ? AND deleted_at IS NULL)",
+        )
+        .bind(inv_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(false);
+
+        if inv_exists {
+            let linked_receipt_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM vouchers WHERE created_from_invoice_id = ? AND deleted_at IS NULL",
+            )
+            .bind(inv_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+
+            for rec_id in &linked_receipt_ids {
+                crate::commands::invoices::soft_delete_payment_voucher_in_tx(&mut tx, rec_id).await?;
+            }
+
+            sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            sqlx::query("DELETE FROM stock_movements WHERE voucher_id = ?")
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            sqlx::query("DELETE FROM payment_allocations WHERE invoice_voucher_id = ?")
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            sqlx::query("DELETE FROM voucher_items WHERE voucher_id = ?")
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            crate::voucher_seq::handle_voucher_deletion_in_tx(&mut tx, inv_id).await?;
+
+            sqlx::query(
+                "UPDATE vouchers SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            )
+            .bind(inv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 3. Reverse any active stock journals for consumed parts
     reverse_parts_stock_journals(&mut tx, &id).await?;
 
-    // Soft delete order
+    // 4. Delete child rows locally so cloud sync prunes them from Turso Cloud immediately
+    sqlx::query("DELETE FROM service_order_parts WHERE order_id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM service_order_labour WHERE order_id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM service_order_status_log WHERE order_id = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 5. Soft delete service order (propagates deletion via cloud sync)
     sqlx::query("UPDATE service_orders SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)

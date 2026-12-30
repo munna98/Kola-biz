@@ -285,6 +285,7 @@ export default function ServiceOrdersPage() {
     }[]>([]);
 
     const [saving, setSaving] = useState(false);
+    const [discountMode, setDiscountMode] = useState<'rate' | 'amount'>('amount');
 
     // In-line adding Part & Labour state
     const [quickPartActiveRow, setQuickPartActiveRow] = useState<number | null>(null);
@@ -609,6 +610,7 @@ export default function ServiceOrdersPage() {
         }]);
         setCurrentOrder(null);
         setCurrentDetail(null);
+        setDiscountMode('amount');
         setActiveTab('device');
         setMode('new');
     };
@@ -715,6 +717,7 @@ export default function ServiceOrdersPage() {
             amount: 0,
         }]);
 
+        setDiscountMode((currentOrder.discount_amount || 0) > 0 ? 'amount' : 'rate');
         setActiveTab(targetTab);
         setMode('editing');
     };
@@ -732,10 +735,13 @@ export default function ServiceOrdersPage() {
     const formLabourTotal = useMemo(() => formLabour.reduce((s, l) => s + (l.amount || (l.quantity * l.rate)), 0), [formLabour]);
     const formSubtotal = useMemo(() => formPartsTotal + formLabourTotal, [formPartsTotal, formLabourTotal]);
     const formDiscountAmount = useMemo(() => {
-        if (formData.discountAmount > 0) return formData.discountAmount;
+        if (discountMode === 'rate' && formData.discountRate > 0) {
+            return Math.round((formSubtotal * formData.discountRate / 100) * 100) / 100;
+        }
+        if (formData.discountAmount > 0) return Math.min(formData.discountAmount, formSubtotal);
         if (formData.discountRate > 0) return Math.round((formSubtotal * formData.discountRate / 100) * 100) / 100;
         return 0;
-    }, [formData.discountAmount, formData.discountRate, formSubtotal]);
+    }, [discountMode, formData.discountAmount, formData.discountRate, formSubtotal]);
     const formGrandTotal = useMemo(() => Math.max(0, formSubtotal - formDiscountAmount), [formSubtotal, formDiscountAmount]);
     const formCommission = useMemo(() => {
         if (formData.commissionType === 'fixed') return formData.commissionRate;
@@ -1449,18 +1455,32 @@ export default function ServiceOrdersPage() {
         }
     };
 
-    // Delete Order
-    const handleDeleteOrder = async () => {
-        if (!currentOrder) return;
-        if (!confirm(`Are you sure you want to delete Service Order ${currentOrder.order_no}? Consumed stock will be restored.`)) {
+    // Delete Order (works for all statuses including delivered/invoiced, just like Sales Invoice)
+    const handleDeleteOrder = async (targetOrder?: ServiceOrder) => {
+        const orderToDelete = targetOrder || currentOrder;
+        if (!orderToDelete) return;
+
+        const details: string[] = ['consumed stock will be restored'];
+        if (orderToDelete.final_invoice_no) {
+            details.unshift(`linked invoice ${orderToDelete.final_invoice_no}`);
+        }
+        if ((orderToDelete.total_paid || 0) > 0 || (orderToDelete.advance_amount || 0) > 0) {
+            details.unshift('all linked receipts');
+        }
+
+        const msg = `Are you sure you want to delete Service Order ${orderToDelete.order_no}? All associated entries (${details.join(', ')}) will be removed.`;
+        if (!confirm(msg)) {
             return;
         }
         try {
-            await invoke('delete_service_order', { id: currentOrder.id });
-            toast.success(`Order ${currentOrder.order_no} deleted`);
-            setMode('list');
-            setCurrentOrder(null);
-            setCurrentDetail(null);
+            await invoke('delete_service_order', { id: orderToDelete.id });
+            toast.success(`Order ${orderToDelete.order_no} and all associated entries deleted`);
+            triggerManualSync(null, false).catch(console.error);
+            if (currentOrder?.id === orderToDelete.id) {
+                setMode('list');
+                setCurrentOrder(null);
+                setCurrentDetail(null);
+            }
             loadOrders();
         } catch (e: any) {
             toast.error(e?.toString() || 'Failed to delete order');
@@ -1498,6 +1518,9 @@ export default function ServiceOrdersPage() {
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e' && mode === 'viewing' && currentOrder && currentOrder.status !== 'cancelled') {
                 e.preventDefault();
                 openEditOrder();
+            } else if ((e.ctrlKey || e.metaKey) && e.key === 'Delete' && mode === 'viewing' && currentOrder) {
+                e.preventDefault();
+                handleDeleteOrder();
             } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && (mode === 'new' || mode === 'editing')) {
                 e.preventDefault();
                 handleSaveOrder();
@@ -1699,8 +1722,8 @@ export default function ServiceOrdersPage() {
                                         variant="outline"
                                         size="icon"
                                         className="h-8 w-8 text-destructive hover:bg-destructive/10"
-                                        onClick={handleDeleteOrder}
-                                        title="Delete Order"
+                                        onClick={() => handleDeleteOrder()}
+                                        title="Delete Order (Ctrl+Delete)"
                                     >
                                         <IconTrash size={15} />
                                     </Button>
@@ -1940,6 +1963,15 @@ export default function ServiceOrdersPage() {
                                                                 <IconBrandWhatsapp size={14} />
                                                             </Button>
                                                         )}
+                                                        <Button
+                                                            size="icon"
+                                                            variant="ghost"
+                                                            className="h-7 w-7 text-destructive hover:bg-destructive/10"
+                                                            onClick={() => handleDeleteOrder(o)}
+                                                            title="Delete Order"
+                                                        >
+                                                            <IconTrash size={14} />
+                                                        </Button>
                                                     </div>
                                                 </td>
                                             </tr>
@@ -3219,8 +3251,9 @@ export default function ServiceOrdersPage() {
                                     className="h-7 w-14 text-xs font-mono text-right p-1"
                                     value={formData.discountRate || ''}
                                     onChange={e => {
-                                        const rate = Math.max(0, Number(e.target.value) || 0);
+                                        const rate = Math.max(0, Math.min(100, Number(e.target.value) || 0));
                                         const amt = formSubtotal > 0 ? Math.round((formSubtotal * rate / 100) * 100) / 100 : 0;
+                                        setDiscountMode('rate');
                                         setFormData(prev => ({ ...prev, discountRate: rate, discountAmount: amt }));
                                     }}
                                     onFocus={e => e.target.select()}
@@ -3242,10 +3275,11 @@ export default function ServiceOrdersPage() {
                                     min={0}
                                     placeholder="0.00"
                                     className="h-7 w-20 text-xs font-mono text-right p-1"
-                                    value={formData.discountAmount || ''}
+                                    value={formDiscountAmount || ''}
                                     onChange={e => {
                                         const amt = Math.max(0, Number(e.target.value) || 0);
                                         const rate = formSubtotal > 0 ? Math.round((amt / formSubtotal * 100) * 100) / 100 : 0;
+                                        setDiscountMode('amount');
                                         setFormData(prev => ({ ...prev, discountAmount: amt, discountRate: rate }));
                                     }}
                                     onFocus={e => e.target.select()}

@@ -3252,11 +3252,18 @@ async fn sync_company_with_conn(
                                     if conflict {
                                         if let Some(seed) = fetch_local_seq_seed(&mut *local_conn, "service_order").await {
                                             if let Ok((_, new_no)) = reserve_next_cloud_number_conn(conn, &seed, "service_order").await {
-                                                let _ = sqlx::query("UPDATE service_orders SET order_no = ? WHERE id = ?")
+                                                let _ = sqlx::query("UPDATE service_orders SET order_no = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                                                     .bind(&new_no)
                                                     .bind(loc_id)
                                                     .execute(&mut *local_conn)
                                                     .await;
+                                                let _ = sqlx::query(
+                                                    "UPDATE vouchers SET reference = ?, updated_at = CURRENT_TIMESTAMP WHERE voucher_type = 'receipt' AND deleted_at IS NULL AND created_from_invoice_id IS NULL AND reference = ?",
+                                                )
+                                                .bind(&new_no)
+                                                .bind(loc_ono)
+                                                .execute(&mut *local_conn)
+                                                .await;
                                                 println!("[CloudSync] Resolved service_order collision on push: {} -> {}", loc_ono, new_no);
                                                 values[ono_i] = libsql::Value::Text(new_no);
                                             }
@@ -3339,7 +3346,7 @@ async fn sync_company_with_conn(
             if let (Some(&lc), Some(&rc)) = (local_counts.get(*table), remote_counts.get(*table)) {
                 if rc > lc {
                     let heal_sql = match *table {
-                        "voucher_items" => "SELECT id FROM vouchers WHERE deleted_at IS NULL AND voucher_type IN ('sales_invoice', 'purchase_invoice', 'sales_return', 'purchase_return', 'sales_quotation', 'delivery_note', 'payment', 'receipt') AND id NOT IN (SELECT DISTINCT voucher_id FROM voucher_items WHERE voucher_id IS NOT NULL) LIMIT 200",
+                        "voucher_items" => "SELECT id FROM vouchers WHERE deleted_at IS NULL AND voucher_type IN ('sales_invoice', 'purchase_invoice', 'service_invoice', 'co_invoice', 'sales_return', 'purchase_return', 'sales_quotation', 'delivery_note', 'payment', 'receipt') AND id NOT IN (SELECT DISTINCT voucher_id FROM voucher_items WHERE voucher_id IS NOT NULL) LIMIT 200",
                         "journal_entries" => "SELECT id FROM vouchers WHERE deleted_at IS NULL AND voucher_type NOT IN ('sales_quotation', 'delivery_note') AND id NOT IN (SELECT DISTINCT voucher_id FROM journal_entries WHERE voucher_id IS NOT NULL) LIMIT 200",
                         "stock_movements" => "SELECT id FROM vouchers WHERE deleted_at IS NULL AND voucher_type IN ('sales_invoice', 'purchase_invoice', 'sales_return', 'purchase_return', 'stock_adjustment', 'stock_journal', 'opening_stock') AND id NOT IN (SELECT DISTINCT voucher_id FROM stock_movements WHERE voucher_id IS NOT NULL) LIMIT 200",
                         _ => "",
