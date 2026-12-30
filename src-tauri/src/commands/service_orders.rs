@@ -41,6 +41,7 @@ pub struct ServiceOrder {
     pub total_amount: f64,
     pub final_invoice_id: Option<String>,
     pub final_invoice_no: Option<String>,
+    pub final_invoice_date: Option<String>,
     pub final_payment_voucher_id: Option<String>,
     pub final_payment_account_id: Option<String>,
     pub status: String,
@@ -129,6 +130,7 @@ pub struct CreateServiceOrderLabour {
 pub struct CreateServiceOrder {
     pub order_date: String,
     pub expected_date: Option<String>,
+    pub invoice_date: Option<String>,
     pub customer_id: String,
     pub device_brand: Option<String>,
     pub device_model: Option<String>,
@@ -169,8 +171,31 @@ pub struct RecordServiceAdvancePayload {
     pub amount: f64,
     pub payment_date: String,
     pub cash_bank_account_id: String,
+    pub payment_method: Option<String>,
     pub narration: Option<String>,
     pub user_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ServiceOrderReceipt {
+    pub id: String,
+    pub voucher_no: String,
+    pub voucher_date: String,
+    pub amount: f64,
+    pub payment_method: Option<String>,
+    pub payment_account_id: Option<String>,
+    pub narration: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateServiceOrderReceiptPayload {
+    pub order_id: String,
+    pub receipt_id: String,
+    pub amount: f64,
+    pub payment_date: String,
+    pub cash_bank_account_id: String,
+    pub payment_method: Option<String>,
+    pub narration: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,6 +236,100 @@ fn calculate_commission(comm_type: &str, comm_rate: f64, labour_total: f64) -> f
         "fixed" => round2(comm_rate),
         _ => round2(labour_total * (comm_rate / 100.0)), // default "percentage"
     }
+}
+
+async fn infer_payment_method_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    account_id: &str,
+) -> String {
+    let group: Option<String> = sqlx::query_scalar(
+        "SELECT account_group FROM chart_of_accounts WHERE id = ? LIMIT 1",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .ok()
+    .flatten();
+
+    match group.as_deref() {
+        Some("Bank Account") => "bank".to_string(),
+        _ => "cash".to_string(),
+    }
+}
+
+pub(crate) async fn get_advance_receipt_ids_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    order_no: &str,
+    advance_voucher_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let adv_narration = format!("Advance received for service order {}", order_no);
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM vouchers
+         WHERE voucher_type = 'receipt' AND deleted_at IS NULL
+           AND (
+               (? IS NOT NULL AND id = ?)
+               OR (created_from_invoice_id IS NULL AND reference = ?)
+               OR (created_from_invoice_id IS NULL AND narration = ?)
+           )
+         ORDER BY voucher_date ASC, created_at ASC",
+    )
+    .bind(advance_voucher_id)
+    .bind(advance_voucher_id)
+    .bind(order_no)
+    .bind(&adv_narration)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(ids)
+}
+
+pub(crate) async fn sync_service_order_advance_totals_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    order_id: &str,
+) -> Result<(), String> {
+    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT order_no, advance_voucher_id, final_invoice_id FROM service_orders WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(order_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (order_no, advance_voucher_id, _final_invoice_id) = match row {
+        Some(r) => r,
+        None => return Ok(()),
+    };
+
+    let receipt_ids = get_advance_receipt_ids_in_tx(tx, &order_no, advance_voucher_id.as_deref()).await?;
+
+    let mut total_advance = 0.0;
+    for r_id in &receipt_ids {
+        let amt: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(grand_total, total_amount, 0.0) FROM vouchers WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(r_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or(0.0);
+        total_advance += amt;
+    }
+
+    let first_id = receipt_ids.first().cloned();
+    sqlx::query(
+        "UPDATE service_orders
+         SET advance_amount = ?, advance_voucher_id = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?",
+    )
+    .bind(round2(total_advance))
+    .bind(&first_id)
+    .bind(order_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
 }
 
 async fn update_receipt_payment_account(
@@ -491,6 +610,7 @@ pub async fn list_service_orders(
             so.total_amount,
             so.final_invoice_id,
             inv.voucher_no as final_invoice_no,
+            inv.voucher_date as final_invoice_date,
             (SELECT id FROM vouchers WHERE created_from_invoice_id = so.final_invoice_id AND voucher_type = 'receipt' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1) as final_payment_voucher_id,
             (SELECT account_id FROM vouchers WHERE created_from_invoice_id = so.final_invoice_id AND voucher_type = 'receipt' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1) as final_payment_account_id,
             so.status,
@@ -498,21 +618,28 @@ pub async fn list_service_orders(
                 WHEN (
                     CASE
                         WHEN so.final_invoice_id IS NOT NULL THEN
-                            MAX(so.advance_amount, COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0))
+                            COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0)
                         ELSE so.advance_amount
                     END
-                ) >= so.total_amount AND so.total_amount > 0 THEN 'paid'
+                ) >= so.total_amount - 0.01 AND so.total_amount > 0 THEN 'paid'
+                WHEN (
+                    CASE
+                        WHEN so.final_invoice_id IS NOT NULL THEN
+                            COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0)
+                        ELSE so.advance_amount
+                    END
+                ) > 0.0 THEN 'partial'
                 ELSE 'pending'
             END as payment_status,
             CASE
                 WHEN so.final_invoice_id IS NOT NULL THEN
-                    MAX(so.advance_amount, COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0))
+                    COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0)
                 ELSE so.advance_amount
             END as total_paid,
             MAX(0.0, so.total_amount - (
                 CASE
                     WHEN so.final_invoice_id IS NOT NULL THEN
-                        MAX(so.advance_amount, COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0))
+                        COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0)
                     ELSE so.advance_amount
                 END
             )) as balance_due,
@@ -587,6 +714,7 @@ pub async fn get_service_order(
             so.total_amount,
             so.final_invoice_id,
             inv.voucher_no as final_invoice_no,
+            inv.voucher_date as final_invoice_date,
             (SELECT id FROM vouchers WHERE created_from_invoice_id = so.final_invoice_id AND voucher_type = 'receipt' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1) as final_payment_voucher_id,
             (SELECT account_id FROM vouchers WHERE created_from_invoice_id = so.final_invoice_id AND voucher_type = 'receipt' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1) as final_payment_account_id,
             so.status,
@@ -594,21 +722,28 @@ pub async fn get_service_order(
                 WHEN (
                     CASE
                         WHEN so.final_invoice_id IS NOT NULL THEN
-                            MAX(so.advance_amount, COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0))
+                            COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0)
                         ELSE so.advance_amount
                     END
-                ) >= so.total_amount AND so.total_amount > 0 THEN 'paid'
+                ) >= so.total_amount - 0.01 AND so.total_amount > 0 THEN 'paid'
+                WHEN (
+                    CASE
+                        WHEN so.final_invoice_id IS NOT NULL THEN
+                            COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0)
+                        ELSE so.advance_amount
+                    END
+                ) > 0.0 THEN 'partial'
                 ELSE 'pending'
             END as payment_status,
             CASE
                 WHEN so.final_invoice_id IS NOT NULL THEN
-                    MAX(so.advance_amount, COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0))
+                    COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0)
                 ELSE so.advance_amount
             END as total_paid,
             MAX(0.0, so.total_amount - (
                 CASE
                     WHEN so.final_invoice_id IS NOT NULL THEN
-                        MAX(so.advance_amount, COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0))
+                        COALESCE((SELECT SUM(allocated_amount) FROM payment_allocations WHERE invoice_voucher_id = so.final_invoice_id), 0.0)
                     ELSE so.advance_amount
                 END
             )) as balance_due,
@@ -745,14 +880,15 @@ pub async fn create_service_order(
                 let receipt_no = get_next_voucher_number_in_tx(&mut tx, "receipt").await?;
                 let receipt_id = Uuid::now_v7().to_string();
                 let rcpt_narration = format!("Advance received for service order {}", order_no);
+                let payment_method = infer_payment_method_in_tx(&mut tx, cash_bank_acc).await;
 
                 sqlx::query(
-                    "INSERT INTO vouchers (id, voucher_no, voucher_type, voucher_date, party_id, party_type,
-                      total_amount, grand_total, narration, status, payment_status, account_id, created_by)
-                     VALUES (?, ?, 'receipt', ?, ?, 'customer', ?, ?, ?, 'posted', 'paid', ?, ?)",
+                    "INSERT INTO vouchers (id, voucher_no, voucher_type, voucher_date, party_id, party_type, reference,
+                      total_amount, grand_total, metadata, narration, status, payment_status, account_id, created_by)
+                     VALUES (?, ?, 'receipt', ?, ?, 'customer', ?, ?, ?, ?, ?, 'posted', 'paid', ?, ?)",
                 )
-                .bind(&receipt_id).bind(&receipt_no).bind(&data.order_date).bind(&customer_account_id)
-                .bind(advance_amount).bind(advance_amount).bind(&rcpt_narration)
+                .bind(&receipt_id).bind(&receipt_no).bind(&data.order_date).bind(&customer_account_id).bind(&order_no)
+                .bind(advance_amount).bind(advance_amount).bind(&payment_method).bind(&rcpt_narration)
                 .bind(cash_bank_acc).bind(&data.user_id)
                 .execute(&mut *tx).await.map_err(|e| e.to_string())?;
 
@@ -881,15 +1017,15 @@ pub async fn update_service_order(
 ) -> Result<(), String> {
     let pool = registry.active_pool().await?;
 
-    let row: Option<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
-        "SELECT status, final_invoice_id, order_no, advance_voucher_id FROM service_orders WHERE id = ? AND deleted_at IS NULL",
+    let row: Option<(String, Option<String>, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT status, final_invoice_id, order_no, advance_voucher_id, customer_id FROM service_orders WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(&id)
     .fetch_optional(&pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let (status, final_invoice_id, order_no, advance_voucher_id) = match row {
+    let (status, final_invoice_id, order_no, advance_voucher_id, old_customer_id) = match row {
         Some(r) => r,
         None => return Err("Service order not found".to_string()),
     };
@@ -899,6 +1035,24 @@ pub async fn update_service_order(
     }
 
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+
+    let old_customer_account_id: String = sqlx::query_scalar(
+        "SELECT id FROM chart_of_accounts WHERE (id = ?1 OR party_id = ?1) AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(&old_customer_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .unwrap_or_else(|| old_customer_id.clone());
+
+    let new_customer_account_id: String = sqlx::query_scalar(
+        "SELECT id FROM chart_of_accounts WHERE (id = ?1 OR party_id = ?1) AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(&data.customer_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .unwrap_or_else(|| data.customer_id.clone());
 
     // Collect existing stock journals for parts to reuse or clean up
     let existing_vouchers: Vec<(String, String)> = sqlx::query_as(
@@ -1049,32 +1203,45 @@ pub async fn update_service_order(
         .unwrap_or(false);
 
         if inv_exists {
-            let customer_account_id: String = sqlx::query_scalar(
-                "SELECT id FROM chart_of_accounts WHERE (id = ?1 OR party_id = ?1) AND deleted_at IS NULL LIMIT 1",
-            )
-            .bind(&data.customer_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_else(|| data.customer_id.clone());
+            let customer_account_id = new_customer_account_id.clone();
 
-            let inv_narration: String = sqlx::query_scalar(
-                "SELECT COALESCE(narration, '') FROM vouchers WHERE id = ?",
-            )
-            .bind(inv_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .unwrap_or(None)
-            .filter(|s: &String| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("Service invoice for order {}", order_no));
+            let inv_narration: String = match data.narration.as_deref() {
+                Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+                _ => sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT narration FROM vouchers WHERE id = ?",
+                )
+                .bind(inv_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .unwrap_or(None)
+                .flatten()
+                .filter(|s: &String| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Service invoice for order {}", order_no)),
+            };
+
+            let inv_date: String = match data.invoice_date.as_deref() {
+                Some(d) if !d.trim().is_empty() => d.trim().to_string(),
+                _ => sqlx::query_scalar::<_, String>(
+                    "SELECT voucher_date FROM vouchers WHERE id = ?",
+                )
+                .bind(inv_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .unwrap_or(None)
+                .unwrap_or_else(|| data.order_date.clone()),
+            };
 
             sqlx::query(
                 "UPDATE vouchers SET
-                 party_id = ?, subtotal = ?, discount_rate = ?, discount_amount = ?,
+                 voucher_date = ?, party_id = ?, reference = ?, narration = ?,
+                 subtotal = ?, discount_rate = ?, discount_amount = ?,
                  total_amount = ?, grand_total = ?, updated_at = CURRENT_TIMESTAMP
                  WHERE id = ?",
             )
+            .bind(&inv_date)
             .bind(&customer_account_id)
+            .bind(&data.reference)
+            .bind(&inv_narration)
             .bind(subtotal)
             .bind(discount_rate)
             .bind(discount_amount)
@@ -1246,7 +1413,7 @@ pub async fn update_service_order(
             .await
             .unwrap_or(0.0);
 
-            let inv_payment_status = if total_allocated >= total_amount && total_amount > 0.0 {
+            let inv_payment_status = if total_amount > 0.0 && total_allocated >= total_amount - 0.01 {
                 "paid"
             } else if total_allocated > 0.0 {
                 "partially_paid"
@@ -1260,6 +1427,68 @@ pub async fn update_service_order(
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // If customer changed, propagate new customer ledger to all linked receipts and payment allocations
+    if old_customer_account_id != new_customer_account_id || old_customer_id != data.customer_id {
+        let mut receipt_ids = get_advance_receipt_ids_in_tx(&mut tx, &order_no, advance_voucher_id.as_deref()).await?;
+
+        if let Some(inv_id) = &final_invoice_id {
+            sqlx::query("UPDATE payment_allocations SET party_id = ? WHERE invoice_voucher_id = ?")
+                .bind(&new_customer_account_id)
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let inv_receipt_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM vouchers
+                 WHERE voucher_type = 'receipt' AND deleted_at IS NULL
+                   AND (
+                       created_from_invoice_id = ?
+                       OR id IN (SELECT payment_voucher_id FROM payment_allocations WHERE invoice_voucher_id = ?)
+                   )",
+            )
+            .bind(inv_id)
+            .bind(inv_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+
+            for rid in inv_receipt_ids {
+                if !receipt_ids.contains(&rid) {
+                    receipt_ids.push(rid);
+                }
+            }
+        }
+
+        for r_id in &receipt_ids {
+            sqlx::query(
+                "UPDATE vouchers SET party_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND voucher_type = 'receipt' AND deleted_at IS NULL",
+            )
+            .bind(&new_customer_account_id)
+            .bind(r_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+
+            sqlx::query("UPDATE voucher_items SET ledger_id = ? WHERE voucher_id = ?")
+                .bind(&new_customer_account_id)
+                .bind(r_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            sqlx::query(
+                "UPDATE journal_entries SET account_id = ? WHERE voucher_id = ? AND (credit > 0 OR account_id = ?)",
+            )
+            .bind(&new_customer_account_id)
+            .bind(r_id)
+            .bind(&old_customer_account_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         }
     }
 
@@ -1381,14 +1610,18 @@ pub async fn record_service_advance(
     let receipt_id = Uuid::now_v7().to_string();
     let narration = payload.narration.clone()
         .unwrap_or_else(|| format!("Advance received for service order {}", order_no));
+    let payment_method = match payload.payment_method.as_deref() {
+        Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+        _ => infer_payment_method_in_tx(&mut tx, &payload.cash_bank_account_id).await,
+    };
 
     sqlx::query(
-        "INSERT INTO vouchers (id, voucher_no, voucher_type, voucher_date, party_id, party_type,
-          total_amount, grand_total, narration, status, payment_status, account_id, created_by)
-         VALUES (?, ?, 'receipt', ?, ?, 'customer', ?, ?, ?, 'posted', 'paid', ?, ?)",
+        "INSERT INTO vouchers (id, voucher_no, voucher_type, voucher_date, party_id, party_type, reference,
+          total_amount, grand_total, metadata, narration, status, payment_status, account_id, created_by)
+         VALUES (?, ?, 'receipt', ?, ?, 'customer', ?, ?, ?, ?, ?, 'posted', 'paid', ?, ?)",
     )
-    .bind(&receipt_id).bind(&receipt_no).bind(&payload.payment_date).bind(&customer_account_id)
-    .bind(payload.amount).bind(payload.amount).bind(&narration)
+    .bind(&receipt_id).bind(&receipt_no).bind(&payload.payment_date).bind(&customer_account_id).bind(&order_no)
+    .bind(payload.amount).bind(payload.amount).bind(&payment_method).bind(&narration)
     .bind(&payload.cash_bank_account_id).bind(&payload.user_id)
     .execute(&mut *tx).await.map_err(|e| e.to_string())?;
 
@@ -1413,13 +1646,7 @@ pub async fn record_service_advance(
         .bind(payload.amount).bind(&narration)
         .execute(&mut *tx).await.map_err(|e| e.to_string())?;
 
-    sqlx::query(
-        "UPDATE service_orders
-         SET advance_amount = advance_amount + ?, advance_voucher_id = COALESCE(advance_voucher_id, ?), updated_at = CURRENT_TIMESTAMP
-         WHERE id = ?",
-    )
-    .bind(payload.amount).bind(&receipt_id).bind(&payload.order_id)
-    .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+    sync_service_order_advance_totals_in_tx(&mut tx, &payload.order_id).await?;
 
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(receipt_id)
@@ -1619,23 +1846,43 @@ pub async fn finalize_service_order(
         }
     }
 
-    // Allocate any advance receipt vouchers against this final invoice
+    // Allocate all active advance receipt vouchers against this final invoice
     let mut total_allocated = 0.0;
-    if advance_amount > 0.0 {
-        if let Some(adv_v_id) = advance_voucher_id {
-            let apply_amount = advance_amount.min(total_amount);
-            let alloc_id = Uuid::now_v7().to_string();
-            sqlx::query(
-                "INSERT INTO payment_allocations (id, payment_voucher_id, invoice_voucher_id, allocated_amount, allocation_date, party_id, party_type)
-                 VALUES (?, ?, ?, ?, ?, ?, 'customer')",
-            )
-            .bind(&alloc_id).bind(&adv_v_id).bind(&inv_id)
-            .bind(apply_amount).bind(&payload.voucher_date).bind(&customer_id)
-            .execute(&mut *tx).await.map_err(|e| e.to_string())?;
-
-            total_allocated += apply_amount;
+    let adv_receipt_ids = get_advance_receipt_ids_in_tx(&mut tx, &order_no, advance_voucher_id.as_deref()).await?;
+    let mut remaining_to_apply = total_amount;
+    for adv_v_id in &adv_receipt_ids {
+        if remaining_to_apply <= 0.009 {
+            break;
         }
+        let adv_amt: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(grand_total, total_amount, 0.0) FROM vouchers WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(adv_v_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or(0.0);
+
+        if adv_amt <= 0.0 {
+            continue;
+        }
+
+        let apply_amount = round2(adv_amt.min(remaining_to_apply));
+        let alloc_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO payment_allocations (id, payment_voucher_id, invoice_voucher_id, allocated_amount, allocation_date, party_id, party_type)
+             VALUES (?, ?, ?, ?, ?, ?, 'customer')",
+        )
+        .bind(&alloc_id).bind(adv_v_id).bind(&inv_id)
+        .bind(apply_amount).bind(&payload.voucher_date).bind(&customer_account_id)
+        .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+
+        total_allocated += apply_amount;
+        remaining_to_apply = (remaining_to_apply - apply_amount).max(0.0);
     }
+
+    // Suppress unused warning on legacy variable when receipts are resolved dynamically
+    let _ = advance_amount;
 
     // Collect remaining payment immediately if requested
     if payload.collect_payment.unwrap_or(false) {
@@ -1646,14 +1893,15 @@ pub async fn finalize_service_order(
                     let receipt_no = get_next_voucher_number_in_tx(&mut tx, "receipt").await?;
                     let receipt_id = Uuid::now_v7().to_string();
                     let rcpt_narration = format!("Final payment for service order {}", order_no);
+                    let payment_method = infer_payment_method_in_tx(&mut tx, cash_bank_acc_id).await;
 
                     sqlx::query(
                         "INSERT INTO vouchers (id, voucher_no, voucher_type, voucher_date, party_id, party_type,
-                          total_amount, grand_total, narration, status, payment_status, account_id, created_by, created_from_invoice_id)
-                         VALUES (?, ?, 'receipt', ?, ?, 'customer', ?, ?, ?, 'posted', 'paid', ?, ?, ?)",
+                          total_amount, grand_total, metadata, narration, status, payment_status, account_id, created_by, created_from_invoice_id)
+                         VALUES (?, ?, 'receipt', ?, ?, 'customer', ?, ?, ?, ?, 'posted', 'paid', ?, ?, ?)",
                     )
                     .bind(&receipt_id).bind(&receipt_no).bind(&payload.voucher_date).bind(&customer_account_id)
-                    .bind(pay_amt).bind(pay_amt).bind(&rcpt_narration)
+                    .bind(pay_amt).bind(pay_amt).bind(&payment_method).bind(&rcpt_narration)
                     .bind(cash_bank_acc_id).bind(&payload.user_id).bind(&inv_id)
                     .execute(&mut *tx).await.map_err(|e| e.to_string())?;
 
@@ -1682,7 +1930,7 @@ pub async fn finalize_service_order(
                          VALUES (?, ?, ?, ?, ?, ?, 'customer')",
                     )
                     .bind(&alloc_id).bind(&receipt_id).bind(&inv_id)
-                    .bind(pay_amt).bind(&payload.voucher_date).bind(&customer_id)
+                    .bind(pay_amt).bind(&payload.voucher_date).bind(&customer_account_id)
                     .execute(&mut *tx).await.map_err(|e| e.to_string())?;
 
                     total_allocated += pay_amt;
@@ -1692,7 +1940,7 @@ pub async fn finalize_service_order(
     }
 
     // Update invoice payment status
-    if total_allocated >= total_amount && total_amount > 0.0 {
+    if total_amount > 0.0 && total_allocated >= total_amount - 0.01 {
         sqlx::query("UPDATE vouchers SET payment_status = 'paid' WHERE id = ?")
             .bind(&inv_id)
             .execute(&mut *tx)
@@ -1807,4 +2055,294 @@ pub async fn get_technician_commission_report(
     .fetch_all(&pool)
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_service_order_receipts(
+    registry: State<'_, Arc<DbRegistry>>,
+    order_id: String,
+) -> Result<Vec<ServiceOrderReceipt>, String> {
+    let pool = registry.active_pool().await?;
+
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT order_no, advance_voucher_id FROM service_orders WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(&order_id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (order_no, advance_voucher_id) = row.ok_or_else(|| "Service order not found".to_string())?;
+    let adv_narration = format!("Advance received for service order {}", order_no);
+
+    let receipts = sqlx::query_as::<_, ServiceOrderReceipt>(
+        "SELECT
+            v.id,
+            v.voucher_no,
+            v.voucher_date,
+            COALESCE(v.grand_total, v.total_amount, 0.0) as amount,
+            v.metadata as payment_method,
+            COALESCE(v.account_id, (SELECT je.account_id FROM journal_entries je WHERE je.voucher_id = v.id AND je.debit > 0 LIMIT 1)) as payment_account_id,
+            v.narration
+         FROM vouchers v
+         WHERE v.voucher_type = 'receipt' AND v.deleted_at IS NULL
+           AND (
+               (? IS NOT NULL AND v.id = ?)
+               OR (v.created_from_invoice_id IS NULL AND v.reference = ?)
+               OR (v.created_from_invoice_id IS NULL AND v.narration = ?)
+           )
+         ORDER BY v.voucher_date ASC, v.created_at ASC",
+    )
+    .bind(&advance_voucher_id)
+    .bind(&advance_voucher_id)
+    .bind(&order_no)
+    .bind(&adv_narration)
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(receipts)
+}
+
+#[tauri::command]
+pub async fn update_service_order_receipt(
+    registry: State<'_, Arc<DbRegistry>>,
+    payload: UpdateServiceOrderReceiptPayload,
+) -> Result<(), String> {
+    if payload.amount <= 0.0 {
+        return Err("Receipt amount must be greater than zero".to_string());
+    }
+
+    let pool = registry.active_pool().await?;
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT customer_id, order_no, advance_voucher_id, final_invoice_id FROM service_orders WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(&payload.order_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (customer_id, order_no, advance_voucher_id, final_invoice_id) =
+        row.ok_or_else(|| "Service order not found".to_string())?;
+
+    let valid_ids = get_advance_receipt_ids_in_tx(&mut tx, &order_no, advance_voucher_id.as_deref()).await?;
+    if !valid_ids.contains(&payload.receipt_id) {
+        return Err("Receipt does not belong to this service order".to_string());
+    }
+
+    let customer_account_id: String = sqlx::query_scalar(
+        "SELECT id FROM chart_of_accounts WHERE (id = ?1 OR party_id = ?1) AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(&customer_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .unwrap_or_else(|| customer_id.clone());
+
+    let payment_method = match payload.payment_method.as_deref() {
+        Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+        _ => infer_payment_method_in_tx(&mut tx, &payload.cash_bank_account_id).await,
+    };
+
+    let existing_narration: Option<String> = sqlx::query_scalar(
+        "SELECT narration FROM vouchers WHERE id = ? AND voucher_type = 'receipt' AND deleted_at IS NULL",
+    )
+    .bind(&payload.receipt_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .flatten();
+
+    let final_narration = match payload.narration.as_deref() {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => existing_narration
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Advance received for service order {}", order_no)),
+    };
+
+    sqlx::query(
+        "UPDATE vouchers
+         SET voucher_date = ?, total_amount = ?, grand_total = ?, metadata = ?,
+             narration = ?, account_id = ?, party_id = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND voucher_type = 'receipt' AND deleted_at IS NULL",
+    )
+    .bind(&payload.payment_date)
+    .bind(round2(payload.amount))
+    .bind(round2(payload.amount))
+    .bind(&payment_method)
+    .bind(&final_narration)
+    .bind(&payload.cash_bank_account_id)
+    .bind(&customer_account_id)
+    .bind(&payload.receipt_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    sqlx::query(
+        "UPDATE voucher_items SET amount = ?, rate = ?, ledger_id = ?, description = ?, remarks = ? WHERE voucher_id = ?",
+    )
+    .bind(round2(payload.amount))
+    .bind(round2(payload.amount))
+    .bind(&customer_account_id)
+    .bind(&final_narration)
+    .bind(&final_narration)
+    .bind(&payload.receipt_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    sqlx::query("DELETE FROM journal_entries WHERE voucher_id = ?")
+        .bind(&payload.receipt_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let je1_id = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO journal_entries (id, voucher_id, account_id, debit, credit, narration) VALUES (?, ?, ?, ?, 0, ?)")
+        .bind(&je1_id)
+        .bind(&payload.receipt_id)
+        .bind(&payload.cash_bank_account_id)
+        .bind(round2(payload.amount))
+        .bind(&final_narration)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let je2_id = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO journal_entries (id, voucher_id, account_id, debit, credit, narration) VALUES (?, ?, ?, 0, ?, ?)")
+        .bind(&je2_id)
+        .bind(&payload.receipt_id)
+        .bind(&customer_account_id)
+        .bind(round2(payload.amount))
+        .bind(&final_narration)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some(inv_id) = final_invoice_id {
+        sqlx::query(
+            "UPDATE payment_allocations
+             SET allocated_amount = ?, allocation_date = ?, remarks = ?, party_id = ?
+             WHERE payment_voucher_id = ? AND invoice_voucher_id = ?",
+        )
+        .bind(round2(payload.amount))
+        .bind(&payload.payment_date)
+        .bind(&final_narration)
+        .bind(&customer_account_id)
+        .bind(&payload.receipt_id)
+        .bind(&inv_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let total_allocated: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(allocated_amount), 0.0) FROM payment_allocations WHERE invoice_voucher_id = ?",
+        )
+        .bind(&inv_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(0.0);
+
+        let invoice_total: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(grand_total, total_amount, 0.0) FROM vouchers WHERE id = ?",
+        )
+        .bind(&inv_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(0.0);
+
+        let inv_status = if invoice_total > 0.0 && total_allocated >= invoice_total - 0.01 {
+            "paid"
+        } else if total_allocated > 0.0 {
+            "partially_paid"
+        } else {
+            "unpaid"
+        };
+
+        sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(inv_status)
+            .bind(&inv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    sync_service_order_advance_totals_in_tx(&mut tx, &payload.order_id).await?;
+
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_service_order_receipt(
+    registry: State<'_, Arc<DbRegistry>>,
+    order_id: String,
+    receipt_id: String,
+) -> Result<(), String> {
+    let pool = registry.active_pool().await?;
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+
+    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT order_no, advance_voucher_id, final_invoice_id FROM service_orders WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(&order_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (order_no, advance_voucher_id, final_invoice_id) =
+        row.ok_or_else(|| "Service order not found".to_string())?;
+
+    let valid_ids = get_advance_receipt_ids_in_tx(&mut tx, &order_no, advance_voucher_id.as_deref()).await?;
+    if !valid_ids.contains(&receipt_id) {
+        return Err("Receipt does not belong to this service order".to_string());
+    }
+
+    sqlx::query("DELETE FROM payment_allocations WHERE payment_voucher_id = ?")
+        .bind(&receipt_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    crate::commands::invoices::soft_delete_payment_voucher_in_tx(&mut tx, &receipt_id).await?;
+
+    if let Some(inv_id) = final_invoice_id {
+        let total_allocated: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(allocated_amount), 0.0) FROM payment_allocations WHERE invoice_voucher_id = ?",
+        )
+        .bind(&inv_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(0.0);
+
+        let invoice_total: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(grand_total, total_amount, 0.0) FROM vouchers WHERE id = ?",
+        )
+        .bind(&inv_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(0.0);
+
+        let inv_status = if invoice_total > 0.0 && total_allocated >= invoice_total - 0.01 {
+            "paid"
+        } else if total_allocated > 0.0 {
+            "partially_paid"
+        } else {
+            "unpaid"
+        };
+
+        sqlx::query("UPDATE vouchers SET payment_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(inv_status)
+            .bind(&inv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    sync_service_order_advance_totals_in_tx(&mut tx, &order_id).await?;
+
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
 }

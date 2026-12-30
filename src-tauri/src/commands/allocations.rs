@@ -269,7 +269,8 @@ pub async fn delete_allocation(
         .map_err(|e| e.to_string())?;
 
     // If this payment/receipt voucher was auto-created from this invoice (quick payment)
-    // and has no remaining allocations, soft-delete it so it doesn't stay orphaned offline or in cloud.
+    // or is a service order's advance receipt, and has no remaining allocations,
+    // soft-delete it so it doesn't stay orphaned offline or in cloud.
     let created_from: Option<Option<String>> = sqlx::query_scalar(
         "SELECT created_from_invoice_id FROM vouchers WHERE id = ? AND deleted_at IS NULL",
     )
@@ -278,7 +279,46 @@ pub async fn delete_allocation(
     .await
     .map_err(|e| e.to_string())?;
 
-    if created_from.flatten().as_deref() == Some(invoice_id.as_str()) {
+    let linked_service_order_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM service_orders WHERE final_invoice_id = ? AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(&invoice_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let is_service_advance = if let Some(ref so_id) = linked_service_order_id {
+        let so_row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT order_no, advance_voucher_id FROM service_orders WHERE id = ?",
+        )
+        .bind(so_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some((order_no, adv_v_id)) = so_row {
+            let adv_narr = format!("Advance received for service order {}", order_no);
+            adv_v_id.as_deref() == Some(payment_voucher_id.as_str())
+                || sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM vouchers
+                        WHERE id = ? AND voucher_type = 'receipt' AND created_from_invoice_id IS NULL
+                          AND (reference = ? OR narration = ?)
+                    )",
+                )
+                .bind(&payment_voucher_id)
+                .bind(&order_no)
+                .bind(&adv_narr)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if created_from.flatten().as_deref() == Some(invoice_id.as_str()) || is_service_advance {
         let remaining_allocs: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM payment_allocations WHERE payment_voucher_id = ?",
         )
@@ -289,6 +329,13 @@ pub async fn delete_allocation(
 
         if remaining_allocs == 0 {
             crate::commands::invoices::soft_delete_payment_voucher_in_tx(&mut tx, &payment_voucher_id)
+                .await?;
+        }
+    }
+
+    if let Some(ref so_id) = linked_service_order_id {
+        if is_service_advance {
+            crate::commands::service_orders::sync_service_order_advance_totals_in_tx(&mut tx, so_id)
                 .await?;
         }
     }
@@ -314,7 +361,7 @@ pub async fn delete_allocation(
     .await
     .map_err(|e| e.to_string())?;
 
-    let status = if (total_allocated - invoice_total).abs() < 0.01 {
+    let status = if invoice_total > 0.0 && total_allocated >= invoice_total - 0.01 {
         "paid"
     } else if total_allocated > 0.0 {
         "partially_paid"
@@ -375,7 +422,7 @@ pub async fn create_quick_payment(
     // Generate voucher number
     let voucher_type = if invoice.3 == "purchase_invoice" {
         "payment"
-    } else if invoice.3 == "sales_invoice" || invoice.3 == "co_invoice" {
+    } else if invoice.3 == "sales_invoice" || invoice.3 == "co_invoice" || invoice.3 == "service_invoice" {
         "receipt"
     } else {
         if invoice.1 == "supplier" {
@@ -535,7 +582,7 @@ pub async fn create_quick_payment(
     .await
     .map_err(|e| e.to_string())?;
 
-    let status = if (total_allocated - invoice_total).abs() < 0.01 {
+    let status = if invoice_total > 0.0 && total_allocated >= invoice_total - 0.01 {
         "paid"
     } else if total_allocated > 0.0 {
         "partially_paid"
@@ -595,7 +642,7 @@ pub async fn update_quick_payment(
 
     let voucher_type = if invoice.3 == "purchase_invoice" {
         "payment"
-    } else if invoice.3 == "sales_invoice" || invoice.3 == "co_invoice" {
+    } else if invoice.3 == "sales_invoice" || invoice.3 == "co_invoice" || invoice.3 == "service_invoice" {
         "receipt"
     } else {
         if invoice.1 == "supplier" {
@@ -628,8 +675,8 @@ pub async fn update_quick_payment(
     .await
     .map_err(|e| e.to_string())?;
 
-    // Update voucher item
-    sqlx::query(
+    // Update voucher item (supports standard quick payments and service order advance/final receipts)
+    let vi_updated = sqlx::query(
         "UPDATE voucher_items 
          SET description = ?,
              amount = ?, 
@@ -648,6 +695,33 @@ pub async fn update_quick_payment(
     .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
+
+    if vi_updated.rows_affected() == 0 {
+        let item_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM voucher_items WHERE voucher_id = ?",
+        )
+        .bind(&payment.payment_voucher_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if item_count == 1 {
+            sqlx::query(
+                "UPDATE voucher_items
+                 SET amount = ?,
+                     rate = ?,
+                     ledger_id = ?
+                 WHERE voucher_id = ?",
+            )
+            .bind(payment.amount)
+            .bind(payment.amount)
+            .bind(&invoice.0)
+            .bind(&payment.payment_voucher_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
 
     // Create new UUIDs for journal entries since we are re-inserting them
     let je_id_1 = Uuid::now_v7().to_string();
@@ -755,7 +829,7 @@ pub async fn update_quick_payment(
     .await
     .map_err(|e| e.to_string())?;
 
-    let status = if (total_allocated - invoice_total).abs() < 0.01 {
+    let status = if invoice_total > 0.0 && total_allocated >= invoice_total - 0.01 {
         "paid"
     } else if total_allocated > 0.0 {
         "partially_paid"
@@ -769,6 +843,20 @@ pub async fn update_quick_payment(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+
+    // If this invoice belongs to a service order, keep advance totals synced in case an advance receipt was edited
+    let linked_service_order_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM service_orders WHERE final_invoice_id = ? AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(&payment.invoice_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Some(so_id) = linked_service_order_id {
+        crate::commands::service_orders::sync_service_order_advance_totals_in_tx(&mut tx, &so_id)
+            .await?;
+    }
 
     tx.commit().await.map_err(|e| e.to_string())?;
 

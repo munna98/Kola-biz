@@ -49,6 +49,8 @@ import { useMoney } from '@/hooks/useMoney';
 import { Combobox, type ComboboxOption } from '@/components/ui/combobox';
 import CustomerDialog from '@/components/dialogs/CustomerDialog';
 import SupplierDialog from '@/components/dialogs/SupplierDialog';
+import PaymentManagementDialog from '@/components/dialogs/PaymentManagementDialog';
+import { triggerManualSync } from '@/lib/tauri';
 import type { Product as TauriProduct, Unit } from '@/lib/tauri';
 import {
     buildProductComboboxOption,
@@ -97,6 +99,7 @@ interface ServiceOrder {
     total_amount: number;
     final_invoice_id?: string | null;
     final_invoice_no?: string | null;
+    final_invoice_date?: string | null;
     final_payment_voucher_id?: string | null;
     final_payment_account_id?: string | null;
     status: string;
@@ -223,7 +226,9 @@ export default function ServiceOrdersPage() {
         customerId: '',
         orderDate: new Date().toISOString().split('T')[0],
         expectedDate: '',
+        invoiceDate: '',
         reference: '',
+        narration: '',
         deviceBrand: '',
         deviceModel: '',
         deviceImei: '',
@@ -244,6 +249,18 @@ export default function ServiceOrdersPage() {
         advancePaymentAccountId: '',
         finalPaymentAccountId: '',
     });
+
+    // Receipts Management Dialog state (works like Sales Invoice PaymentManagementDialog)
+    const [showReceiptsDialog, setShowReceiptsDialog] = useState(false);
+    const [receiptsReadOnly, setReceiptsReadOnly] = useState(false);
+    const [receiptsOrderContext, setReceiptsOrderContext] = useState<{
+        orderId: string;
+        invoiceId?: string;
+        no: string;
+        amount: number;
+        date: string;
+        partyName: string;
+    } | null>(null);
 
     const [formParts, setFormParts] = useState<{
         id?: string;
@@ -549,7 +566,9 @@ export default function ServiceOrdersPage() {
             customerId: '',
             orderDate: new Date().toISOString().split('T')[0],
             expectedDate: '',
+            invoiceDate: '',
             reference: '',
+            narration: '',
             deviceBrand: '',
             deviceModel: '',
             deviceImei: '',
@@ -632,7 +651,9 @@ export default function ServiceOrdersPage() {
             customerId: currentOrder.customer_id,
             orderDate: currentOrder.order_date,
             expectedDate: currentOrder.expected_date || '',
+            invoiceDate: currentOrder.final_invoice_date || '',
             reference: currentOrder.reference || '',
+            narration: currentOrder.narration || '',
             deviceBrand: currentOrder.device_brand || '',
             deviceModel: currentOrder.device_model || '',
             deviceImei: currentOrder.device_imei || '',
@@ -643,7 +664,7 @@ export default function ServiceOrdersPage() {
             technicianNotes: currentOrder.technician_notes || '',
             assignedTo: currentOrder.assigned_to || '',
             commissionType: currentOrder.commission_type || 'percentage',
-            commissionRate: currentOrder.commission_rate || 20,
+            commissionRate: currentOrder.commission_rate ?? 0,
             estimatedCost: currentOrder.estimated_cost || 0,
             discountRate: currentOrder.discount_rate || 0,
             discountAmount: currentOrder.discount_amount || 0,
@@ -721,6 +742,19 @@ export default function ServiceOrdersPage() {
         return formLabourTotal * (formData.commissionRate / 100);
     }, [formData.commissionType, formData.commissionRate, formLabourTotal]);
 
+    const openReceiptsDialog = (order: ServiceOrder, readOnly: boolean, overrideAmount?: number, overrideDate?: string, overridePartyName?: string) => {
+        setReceiptsOrderContext({
+            orderId: order.id,
+            invoiceId: order.final_invoice_id || undefined,
+            no: order.final_invoice_no || order.order_no,
+            amount: overrideAmount !== undefined ? overrideAmount : order.total_amount,
+            date: overrideDate || order.final_invoice_date || order.order_date,
+            partyName: overridePartyName || order.customer_name || '',
+        });
+        setReceiptsReadOnly(readOnly);
+        setShowReceiptsDialog(true);
+    };
+
     // Save Form (Create or Edit)
     const handleSaveOrder = async () => {
         if (!formData.customerId) {
@@ -737,6 +771,7 @@ export default function ServiceOrdersPage() {
             const payload = {
                 order_date: formData.orderDate,
                 expected_date: formData.expectedDate || null,
+                invoice_date: mode === 'editing' && currentOrder?.final_invoice_id ? (formData.invoiceDate || null) : null,
                 customer_id: formData.customerId,
                 device_brand: formData.deviceBrand || null,
                 device_model: formData.deviceModel || null,
@@ -754,10 +789,10 @@ export default function ServiceOrdersPage() {
                 discount_amount: formDiscountAmount || 0,
                 advance_amount: formData.collectAdvance ? Number(formData.advanceAmount) || 0 : 0,
                 cash_bank_account_id: formData.collectAdvance ? formData.cashBankAccount : null,
-                advance_payment_account_id: mode === 'editing' ? (formData.advancePaymentAccountId || null) : null,
-                final_payment_account_id: mode === 'editing' ? (formData.finalPaymentAccountId || null) : null,
+                advance_payment_account_id: null,
+                final_payment_account_id: null,
                 reference: formData.reference || null,
-                narration: null,
+                narration: formData.narration || null,
                 parts: formParts
                     .filter(p => !!p.productId && p.productId.trim() !== '')
                     .map(p => ({
@@ -769,19 +804,22 @@ export default function ServiceOrdersPage() {
                         selling_amount: p.quantity * p.sellingRate,
                         unit_id: p.unitId || null,
                     })),
-                labour: formLabour.map(l => ({
-                    service_id: l.serviceId || null,
-                    description: l.description,
-                    quantity: l.quantity,
-                    rate: l.rate,
-                    amount: l.amount,
-                })),
+                labour: formLabour
+                    .filter(l => (l.description && l.description.trim() !== '') || !!l.serviceId || (l.amount || 0) > 0)
+                    .map(l => ({
+                        service_id: l.serviceId || null,
+                        description: l.description,
+                        quantity: l.quantity,
+                        rate: l.rate,
+                        amount: l.amount,
+                    })),
                 user_id: null,
             };
 
             if (mode === 'new') {
                 const orderId = await invoke<string>('create_service_order', { data: payload });
                 toast.success('Service Order created successfully');
+                triggerManualSync(null, false).catch(console.error);
                 await loadOrders();
                 const detail = await invoke<ServiceOrderDetail>('get_service_order', { id: orderId });
                 setCurrentOrder(detail.order);
@@ -790,11 +828,15 @@ export default function ServiceOrdersPage() {
             } else if (mode === 'editing' && currentOrder) {
                 await invoke('update_service_order', { id: currentOrder.id, data: payload });
                 toast.success('Service Order updated successfully');
+                triggerManualSync(null, false).catch(console.error);
                 await loadOrders();
                 const detail = await invoke<ServiceOrderDetail>('get_service_order', { id: currentOrder.id });
                 setCurrentOrder(detail.order);
                 setCurrentDetail(detail);
                 setMode('viewing');
+
+                // Auto-open Receipts management dialog right after editing (just like Sales Invoice)
+                openReceiptsDialog(detail.order, false, detail.order.total_amount, detail.order.final_invoice_date || detail.order.order_date, detail.order.customer_name);
             }
         } catch (err: any) {
             toast.error(err?.toString() || 'Failed to save service order');
@@ -1449,6 +1491,22 @@ export default function ServiceOrdersPage() {
         }
     };
 
+    // Refresh after receipt edits or keyboard shortcuts
+    useEffect(() => {
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (showReceiptsDialog || statusModalOpen || finalizeDialogOpen || quickAddPartOpen) return;
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e' && mode === 'viewing' && currentOrder && currentOrder.status !== 'cancelled') {
+                e.preventDefault();
+                openEditOrder();
+            } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && (mode === 'new' || mode === 'editing')) {
+                e.preventDefault();
+                handleSaveOrder();
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    });
+
     // ==================== RENDER: TOP HEADER BAR ====================
     const renderHeader = () => {
         const displayNo = mode === 'new' ? nextOrderNo : currentOrder?.order_no;
@@ -1632,7 +1690,7 @@ export default function ServiceOrdersPage() {
                                             size="icon"
                                             className="h-8 w-8"
                                             onClick={() => openEditOrder()}
-                                            title="Edit Order"
+                                            title="Edit Order (Ctrl+E)"
                                         >
                                             <IconEdit size={15} />
                                         </Button>
@@ -1648,6 +1706,16 @@ export default function ServiceOrdersPage() {
                                     </Button>
                                 </div>
 
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-8 text-xs gap-1.5"
+                                    onClick={() => openReceiptsDialog(currentOrder, true)}
+                                    title="View Receipts"
+                                >
+                                    <IconCash size={14} /> Receipts
+                                </Button>
+
                                 <Button size="sm" className="h-8 text-xs gap-1.5" onClick={openNewOrder}>
                                     <IconPlus size={15} /> New Order
                                 </Button>
@@ -1659,6 +1727,23 @@ export default function ServiceOrdersPage() {
                                 <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleCancelForm}>
                                     <IconX size={14} className="mr-1" /> Cancel
                                 </Button>
+                                {mode === 'editing' && currentOrder && (
+                                    <Button
+                                        variant="outline"
+                                        size="sm"
+                                        className="h-8 text-xs gap-1.5"
+                                        onClick={() => openReceiptsDialog(
+                                            currentOrder,
+                                            false,
+                                            formGrandTotal,
+                                            formData.invoiceDate || currentOrder.final_invoice_date || formData.orderDate,
+                                            customers.find(c => c.id === formData.customerId)?.name || currentOrder.customer_name
+                                        )}
+                                        title="Manage Receipts"
+                                    >
+                                        <IconCash size={14} /> Receipts
+                                    </Button>
+                                )}
                                 <Button size="sm" className="h-8 text-xs gap-1.5" onClick={handleSaveOrder} disabled={saving}>
                                     <IconDeviceFloppy size={14} />
                                     {saving ? 'Saving...' : mode === 'editing' ? 'Update Order' : 'Save Service Order'}
@@ -1979,7 +2064,31 @@ export default function ServiceOrdersPage() {
                                 </Card>
                             )}
 
-                            <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                            {(o.reference || o.narration || o.final_invoice_no) && (
+                                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                                    {o.final_invoice_no && (
+                                        <div className="p-3 bg-muted/20 rounded-lg border">
+                                            <span className="text-muted-foreground block mb-0.5">Linked Invoice</span>
+                                            <span className="font-mono font-semibold text-foreground">{o.final_invoice_no}</span>
+                                            {o.final_invoice_date && <span className="text-muted-foreground ml-2">({o.final_invoice_date})</span>}
+                                        </div>
+                                    )}
+                                    {o.reference && (
+                                        <div className="p-3 bg-muted/20 rounded-lg border">
+                                            <span className="text-muted-foreground block mb-0.5">Reference</span>
+                                            <span className="font-medium text-foreground">{o.reference}</span>
+                                        </div>
+                                    )}
+                                    {o.narration && (
+                                        <div className="p-3 bg-muted/20 rounded-lg border">
+                                            <span className="text-muted-foreground block mb-0.5">Narration</span>
+                                            <span className="text-foreground whitespace-pre-wrap">{o.narration}</span>
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
                                 <div className="p-3 bg-muted/30 rounded-lg border text-xs">
                                     <span className="text-muted-foreground block mb-0.5">Gross Bill</span>
                                     <span className="font-bold text-sm font-mono">{money((o.total_parts_billed || 0) + (o.total_labour_cost || 0))}</span>
@@ -1991,6 +2100,10 @@ export default function ServiceOrdersPage() {
                                 <div className="p-3 bg-muted/30 rounded-lg border text-xs">
                                     <span className="text-muted-foreground block mb-0.5">Advance Received</span>
                                     <span className="font-bold text-sm font-mono text-blue-600">{money(o.advance_amount)}</span>
+                                </div>
+                                <div className="p-3 bg-muted/30 rounded-lg border text-xs">
+                                    <span className="text-muted-foreground block mb-0.5">Total Paid</span>
+                                    <span className="font-bold text-sm font-mono text-emerald-600">{money(o.total_paid)}</span>
                                 </div>
                                 <div className="p-3 bg-muted/30 rounded-lg border text-xs">
                                     <span className="text-muted-foreground block mb-0.5">Tech Commission</span>
@@ -2632,51 +2745,89 @@ export default function ServiceOrdersPage() {
                                         </div>
                                     )}
                                 </div>
-                            ) : (currentOrder?.advance_voucher_id || currentOrder?.final_payment_voucher_id) ? (
-                                <div className="p-3 bg-muted/30 rounded-lg border space-y-2">
-                                    <div className="text-xs font-medium text-foreground">Recorded Payment Method</div>
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                                        {currentOrder?.advance_voucher_id && (
-                                            <div>
-                                                <Label className="text-xs">
-                                                    Advance Payment Account ({money(currentOrder.advance_amount)})
-                                                </Label>
-                                                <Select
-                                                    value={formData.advancePaymentAccountId}
-                                                    onValueChange={v => setFormData(f => ({ ...f, advancePaymentAccountId: v }))}
-                                                >
-                                                    <SelectTrigger className="h-8 text-xs mt-1">
-                                                        <SelectValue placeholder="Select Cash / Bank" />
-                                                    </SelectTrigger>
-                                                    <SelectContent>
-                                                        {paymentAccounts.map(a => (
-                                                            <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>
-                                                        ))}
-                                                    </SelectContent>
-                                                </Select>
-                                            </div>
-                                        )}
-                                        {currentOrder?.final_payment_voucher_id && (
-                                            <div>
-                                                <Label className="text-xs">Final Payment Account</Label>
-                                                <Select
-                                                    value={formData.finalPaymentAccountId}
-                                                    onValueChange={v => setFormData(f => ({ ...f, finalPaymentAccountId: v }))}
-                                                >
-                                                    <SelectTrigger className="h-8 text-xs mt-1">
-                                                        <SelectValue placeholder="Select Cash / Bank" />
-                                                    </SelectTrigger>
-                                                    <SelectContent>
-                                                        {paymentAccounts.map(a => (
-                                                            <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>
-                                                        ))}
-                                                    </SelectContent>
-                                                </Select>
-                                            </div>
-                                        )}
+                            ) : currentOrder ? (
+                                <div className="p-3 bg-muted/30 rounded-lg border flex items-center justify-between gap-4">
+                                    <div className="space-y-0.5">
+                                        <div className="text-xs font-medium text-foreground">Receipts &amp; Payments</div>
+                                        <div className="text-[11px] text-muted-foreground">
+                                            Paid: <strong className="font-mono text-emerald-600">{money(currentOrder.total_paid)}</strong>
+                                            {' • '}
+                                            Balance Due: <strong className="font-mono text-amber-600">{money(Math.max(0, formGrandTotal - (currentOrder.total_paid || 0)))}</strong>
+                                        </div>
+                                        <div className="text-[10px] text-muted-foreground">
+                                            Edit amounts, accounts, methods, add split receipts, or delete receipts. Also opens automatically after updating.
+                                        </div>
                                     </div>
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="sm"
+                                        className="h-8 text-xs gap-1.5 shrink-0"
+                                        onClick={() => openReceiptsDialog(
+                                            currentOrder,
+                                            false,
+                                            formGrandTotal,
+                                            formData.invoiceDate || currentOrder.final_invoice_date || formData.orderDate,
+                                            customers.find(c => c.id === formData.customerId)?.name || currentOrder.customer_name
+                                        )}
+                                    >
+                                        <IconCash size={14} /> Manage Receipts
+                                    </Button>
                                 </div>
                             ) : null}
+
+                            {/* Additional Details: Reference, Invoice Date, Technician Notes & Narration */}
+                            <div className={`grid gap-4 ${mode === 'editing' && currentOrder?.final_invoice_id ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                                <div>
+                                    <Label className="text-xs font-medium mb-1 block">Reference</Label>
+                                    <Input
+                                        id="so-reference"
+                                        placeholder="Optional reference number or tag..."
+                                        className="h-8 text-xs"
+                                        value={formData.reference}
+                                        onChange={e => setFormData(f => ({ ...f, reference: e.target.value }))}
+                                    />
+                                </div>
+                                {mode === 'editing' && currentOrder?.final_invoice_id && (
+                                    <div>
+                                        <Label className="text-xs font-medium mb-1 block">
+                                            Invoice Date ({currentOrder.final_invoice_no || 'Service Invoice'})
+                                        </Label>
+                                        <Input
+                                            id="so-invoice-date"
+                                            type="date"
+                                            className="h-8 text-xs"
+                                            value={formData.invoiceDate}
+                                            onChange={e => setFormData(f => ({ ...f, invoiceDate: e.target.value }))}
+                                        />
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-4">
+                                <div>
+                                    <Label className="text-xs font-medium mb-1 block">Technician Diagnostics &amp; Notes</Label>
+                                    <Textarea
+                                        id="so-tech-notes"
+                                        rows={2}
+                                        placeholder="Internal repair notes, diagnosis details..."
+                                        className="text-xs"
+                                        value={formData.technicianNotes}
+                                        onChange={e => setFormData(f => ({ ...f, technicianNotes: e.target.value }))}
+                                    />
+                                </div>
+                                <div>
+                                    <Label className="text-xs font-medium mb-1 block">Narration</Label>
+                                    <Textarea
+                                        id="so-narration"
+                                        rows={2}
+                                        placeholder="Optional invoice/order narration..."
+                                        className="text-xs"
+                                        value={formData.narration}
+                                        onChange={e => setFormData(f => ({ ...f, narration: e.target.value }))}
+                                    />
+                                </div>
+                            </div>
                         </TabsContent>
 
                         {/* TAB 2: PARTS CONSUMED */}
@@ -3529,6 +3680,29 @@ export default function ServiceOrdersPage() {
                     </DialogFooter>
                 </DialogContent>
             </Dialog>
+
+            {/* 6. Receipts Management Dialog (Complete editing just like Sales Invoice) */}
+            <PaymentManagementDialog
+                mode="receipt"
+                open={showReceiptsDialog}
+                onOpenChange={(open) => {
+                    setShowReceiptsDialog(open);
+                    if (!open) {
+                        setReceiptsOrderContext(null);
+                    }
+                }}
+                invoiceId={receiptsOrderContext?.invoiceId}
+                serviceOrderId={!receiptsOrderContext?.invoiceId ? receiptsOrderContext?.orderId : undefined}
+                invoiceNo={receiptsOrderContext?.no || ''}
+                invoiceAmount={receiptsOrderContext?.amount || 0}
+                invoiceDate={receiptsOrderContext?.date || new Date().toISOString().split('T')[0]}
+                partyName={receiptsOrderContext?.partyName || ''}
+                readOnly={receiptsReadOnly}
+                onSuccess={async () => {
+                    triggerManualSync(null, false).catch(console.error);
+                    await refreshCurrentDetail();
+                }}
+            />
         </div>
     );
 }

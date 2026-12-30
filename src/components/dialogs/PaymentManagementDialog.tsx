@@ -25,6 +25,7 @@ interface PaymentManagementDialogProps {
     onOpenChange: (open: boolean) => void;
     onSuccess?: () => void;
     invoiceId?: string;
+    serviceOrderId?: string;
     invoiceNo?: string;
     invoiceAmount?: number;
     invoiceDate?: string;
@@ -47,6 +48,16 @@ interface Allocation {
     payment_account_id: string | null; // UUID from chart_of_accounts
 }
 
+interface ServiceOrderReceipt {
+    id: string;
+    voucher_no: string;
+    voucher_date: string;
+    amount: number;
+    payment_method: string | null;
+    payment_account_id: string | null;
+    narration: string | null;
+}
+
 interface CashBankAccount {
     id: string; // UUID from chart_of_accounts
     name: string;
@@ -58,6 +69,7 @@ interface PaymentLine {
     account_id: string; // UUID matching chart_of_accounts.id
     amount: number;
     method: string;
+    payment_date?: string; // Preserves original receipt date on edit
 }
 
 export default function PaymentManagementDialog({
@@ -66,6 +78,7 @@ export default function PaymentManagementDialog({
     onOpenChange,
     onSuccess,
     invoiceId,
+    serviceOrderId,
     invoiceNo = '',
     invoiceAmount = 0,
     invoiceDate = new Date().toISOString().split('T')[0],
@@ -75,6 +88,8 @@ export default function PaymentManagementDialog({
     currencySymbol,
     currencyCode,
 }: PaymentManagementDialogProps) {
+    const isServiceOrderMode = !invoiceId && !!serviceOrderId;
+    const targetId = invoiceId || serviceOrderId;
     // Data states
     const [allocations, setAllocations] = useState<Allocation[]>([]);
     const [cashBankAccounts, setCashBankAccounts] = useState<CashBankAccount[]>([]);
@@ -115,13 +130,15 @@ export default function PaymentManagementDialog({
                 } else {
                     loadAllocations();
                 }
+            } else if (serviceOrderId) {
+                loadServiceOrderReceipts();
             }
             // Auto-focus save button for quick keyboard workflow
             setTimeout(() => {
                 saveButtonRef.current?.focus();
             }, 150);
         }
-    }, [open, invoiceId]);
+    }, [open, invoiceId, serviceOrderId]);
 
     useEffect(() => {
         if (!open || readOnly || paymentLines.length === 0) {
@@ -174,7 +191,8 @@ export default function PaymentManagementDialog({
                 payment_voucher_id: alloc.payment_voucher_id,
                 account_id: alloc.payment_account_id || '', // UUID string
                 amount: alloc.allocated_amount,
-                method: alloc.payment_method || 'cash'
+                method: alloc.payment_method || 'cash',
+                payment_date: alloc.payment_voucher_date,
             }));
 
             // Only update payment lines if we haven't modified them yet (on initial load)
@@ -195,6 +213,44 @@ export default function PaymentManagementDialog({
         } catch (error) {
             console.error('Failed to load allocations:', error);
             toast.error('Failed to load existing payments');
+        } finally {
+            setLoadingAllocations(false);
+        }
+    };
+
+    const loadServiceOrderReceipts = async () => {
+        if (!serviceOrderId) return;
+        try {
+            setLoadingAllocations(true);
+            const data = await invoke<ServiceOrderReceipt[]>('get_service_order_receipts', {
+                orderId: serviceOrderId,
+            });
+            const mappedAllocs: Allocation[] = (data || []).map(r => ({
+                id: r.id,
+                payment_voucher_id: r.id,
+                payment_voucher_no: r.voucher_no,
+                payment_voucher_date: r.voucher_date,
+                allocated_amount: r.amount,
+                allocation_date: r.voucher_date,
+                remarks: r.narration,
+                payment_method: r.payment_method,
+                payment_account_id: r.payment_account_id,
+            }));
+            setAllocations(mappedAllocs);
+
+            const existingLines: PaymentLine[] = mappedAllocs.map(alloc => ({
+                id: `existing-${alloc.id}`,
+                payment_voucher_id: alloc.payment_voucher_id,
+                account_id: alloc.payment_account_id || '',
+                amount: alloc.allocated_amount,
+                method: alloc.payment_method || 'cash',
+                payment_date: alloc.payment_voucher_date,
+            }));
+
+            setPaymentLines(prev => (existingLines.length > 0 ? existingLines : prev));
+        } catch (error) {
+            console.error('Failed to load service order receipts:', error);
+            toast.error('Failed to load existing receipts');
         } finally {
             setLoadingAllocations(false);
         }
@@ -228,7 +284,7 @@ export default function PaymentManagementDialog({
     // Effect to add default line if everything loaded and empty
     // Only run this ONCE after loading is done and we have no lines
     useEffect(() => {
-        if (!loadingAllocations && cashBankAccounts.length > 0 && invoiceId && !hasInitialized.current) {
+        if (!loadingAllocations && cashBankAccounts.length > 0 && targetId && !hasInitialized.current) {
             const cashAccount = cashBankAccounts.find(a => a.name.toLowerCase().includes('cash')) || cashBankAccounts[0];
             const existingSum = paymentLines.filter(l => l.payment_voucher_id).reduce((sum, l) => sum + (l.amount || 0), 0);
             const remaining = Math.max(0, invoiceAmount - existingSum);
@@ -252,7 +308,7 @@ export default function PaymentManagementDialog({
             }
             hasInitialized.current = true;
         }
-    }, [loadingAllocations, cashBankAccounts, invoiceId, invoiceAmount, paymentLines]);
+    }, [loadingAllocations, cashBankAccounts, targetId, invoiceAmount, paymentLines]);
 
     const addPaymentLine = () => {
         const cashAccount = cashBankAccounts.find(a => a.name.toLowerCase().includes('cash')) || cashBankAccounts[0];
@@ -321,6 +377,50 @@ export default function PaymentManagementDialog({
         try {
             setLoading(true);
 
+            if (isServiceOrderMode && serviceOrderId) {
+                // 1. Delete removed advance receipts
+                for (const alloc of deletedAllocations) {
+                    await invoke('delete_service_order_receipt', {
+                        orderId: serviceOrderId,
+                        receiptId: alloc.payment_voucher_id,
+                    });
+                }
+
+                // 2. Process current lines (Create or Update)
+                for (const line of validLines) {
+                    if (line.payment_voucher_id) {
+                        await invoke('update_service_order_receipt', {
+                            payload: {
+                                order_id: serviceOrderId,
+                                receipt_id: line.payment_voucher_id,
+                                amount: line.amount,
+                                cash_bank_account_id: line.account_id,
+                                payment_date: line.payment_date || invoiceDate,
+                                payment_method: line.method,
+                                narration: null,
+                            },
+                        });
+                    } else {
+                        await invoke('record_service_advance', {
+                            payload: {
+                                order_id: serviceOrderId,
+                                amount: line.amount,
+                                cash_bank_account_id: line.account_id,
+                                payment_date: invoiceDate,
+                                payment_method: line.method,
+                                narration: null,
+                                user_id: null,
+                            },
+                        });
+                    }
+                }
+
+                toast.success('Receipts updated successfully');
+                if (onSuccess) onSuccess();
+                handleClose();
+                return;
+            }
+
             // 1. Delete removed allocations
             for (const alloc of deletedAllocations) {
                 await invoke('delete_allocation', { id: alloc.id });
@@ -339,7 +439,7 @@ export default function PaymentManagementDialog({
                             invoice_id: invoiceId,
                             amount: line.amount,
                             payment_account_id: line.account_id, // Already a UUID string
-                            payment_date: invoiceDate,
+                            payment_date: line.payment_date || invoiceDate,
                             payment_method: line.method,
                             remarks: autoRemarks,
                         }
@@ -427,7 +527,7 @@ export default function PaymentManagementDialog({
                         </DialogTitle>
                         <div className="text-sm space-y-1">
                             <div className="text-muted-foreground">
-                                {partyName} • Invoice Amount: {money(invoiceAmount)}
+                                {partyName} • {isServiceOrderMode ? 'Order Amount' : 'Invoice Amount'}: {money(invoiceAmount)}
                             </div>
                             {remainingAmount !== invoiceAmount && (
                                 <div className="flex items-center gap-2">
@@ -567,7 +667,7 @@ export default function PaymentManagementDialog({
 
                                 {/* Total - show total payments now */}
                                 <div className="border-t pt-2 mt-2 flex justify-between text-sm font-medium">
-                                    <span>Total Payments:</span>
+                                    <span>{mode === 'payment' ? 'Total Payments:' : 'Total Receipts:'}</span>
                                     <span className="font-mono">
                                         {money(paymentLines.reduce((sum, line) => sum + (line.amount || 0), 0))}
                                     </span>

@@ -458,6 +458,9 @@ pub fn run() {
             commands::service_orders::finalize_service_order,
             commands::service_orders::delete_service_order,
             commands::service_orders::get_technician_commission_report,
+            commands::service_orders::get_service_order_receipts,
+            commands::service_orders::update_service_order_receipt,
+            commands::service_orders::delete_service_order_receipt,
 
         ])
         .plugin(tauri_plugin_opener::init())
